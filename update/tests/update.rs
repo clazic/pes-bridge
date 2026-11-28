@@ -83,6 +83,12 @@ mod t {
                 }
             });
             ctrl.exit_requested().await;
+            if mode == "noexit" {
+                // 끝내라는 말을 듣지 않는 판 — 강제로 끝낼 때까지 돈다
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            }
             0
         })
     }
@@ -282,6 +288,34 @@ mod t {
                 bail!("관리자가 옛 가짜 브리지를 켜지 못했어요");
             }
             Ok(())
+        }
+
+        /// 옛 브리지를 다른 실행 경로로 켠다(이미 돌던 옛 판은 끈다) — 업데이터가 「우리 브리지」로 알아보는지 시험
+        async fn restart_old_at(&mut self, exe: &Path, mode: &str) -> Result<()> {
+            if let Some(p) = self.old.take() {
+                pes_update_core::proc::kill(p);
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            put_exe(exe, &script("fake-bridge", "0.1.0", mode)?)?;
+            let mut c = std::process::Command::new(exe)
+                .env("PES_UPDATE_HOME", &self.home)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            self.old = Some(c.id());
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+            let l = self.layout();
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                if health(&l).await.is_some_and(|h| Some(h.pid) == self.old) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            bail!("다른 경로의 옛 가짜 브리지가 켜지지 않았어요")
         }
 
         fn layout(&self) -> Layout {
@@ -987,6 +1021,41 @@ mod t {
         Ok(())
     }
 
+    /// (재검수 4) 옛 브리지가 끝내라는 말을 듣지 않고 우리 설치의 프로세스로도 확인되지 않으면(강제로 끄지 않음) —
+    /// 말없이 넘어가지 않고 교체 실패로 적는다. bin 은 옛 판으로 되돌리고(판 탓 아님 · bad 없음) 옛 프로세스는 그대로 일한다
+    async fn u26_old_refuses_to_stop(k: &Keys) -> Result<()> {
+        let mut e = Env::new(k, "ok").await?;
+        let other = e.home.join("elsewhere").join("pes-bridge");
+        e.restart_old_at(&other, "noexit").await?;
+        let pid0 = e.old;
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_STOP_SEC", "2")], true).await?;
+        ensure(code == 1 && err.contains("swap fail"), &format!("끝나지 않은 옛 판을 말없이 넘김: {code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 옛 판으로 돌아오지 않음")?;
+        ensure(e.bad().get("0.2.0").is_none(), &format!("판 탓이 아닌데 bad-versions: {}", e.bad()))?;
+        let h = health(&e.layout()).await;
+        ensure(h.as_ref().map(|h| h.pid) == pid0 && h.is_some_and(|h| !h.draining), "옛 프로세스가 그대로 일하지 않음(drain 풀림)")?;
+        ensure(e.state()?["phase"] == "failed", &format!("phase {}", e.state()?["phase"]))?;
+        Ok(())
+    }
+
+    /// (재검수 4) 실행 경로 비교는 정규화한다 — /var 와 /private/var(심볼릭 링크)처럼 같은 파일을 다른 경로로 켠 브리지도 우리 것
+    async fn u27_stop_matches_canonical_path(k: &Keys) -> Result<()> {
+        let mut e = Env::new(k, "ok").await?;
+        // 설치 폴더를 가리키는 심볼릭 링크(alias → bridge)로 켠다 — 실행 줄의 경로 글자는 설치 폴더 bin/ 과 다르다
+        let alias = e.home.with_file_name("alias");
+        std::os::unix::fs::symlink(&e.home, &alias)?;
+        let via = alias.join("bin").join("pes-bridge");
+        e.restart_old_at(&via, "noexit").await?;
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_STOP_SEC", "2")], true).await?;
+        ensure(code == 0, &format!("정규화한 경로의 옛 판을 끄지 못함: {code} {err}"))?;
+        let old = e.old.ok_or_else(|| anyhow!("옛 pid 없음"))?;
+        ensure(!pes_update_core::proc::pid_alive(old), &format!("옛 프로세스 {old} 가 아직 돎(우리 것으로 알아보지 못해 끄지 않음): {err}"))?;
+        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌지 않음")?;
+        Ok(())
+    }
+
     type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
 
     macro_rules! tests {
@@ -1002,7 +1071,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {

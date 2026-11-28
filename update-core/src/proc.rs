@@ -66,10 +66,30 @@ fn parse_etime(s: &str) -> Option<u64> {
     Some(days * 86_400 + secs)
 }
 
-/// 끄려는 pid 가 control.json 을 쓴 그 프로세스인가 — 실행 줄에 path_part(설치 폴더 bin/)가 있고,
+/// 실행 줄이 dir(설치 폴더 bin/) 의 파일을 가리키나 — 글자 그대로, 또는 정규화한 경로로(/var 와 /private/var,
+/// 설치 폴더를 가리키는 심볼릭 링크처럼 같은 파일을 다른 글자로 켠 것도 같다고 본다)
+#[cfg(unix)]
+fn cmd_in_dir(cmd: &str, dir: &Path) -> bool {
+    let raw = dir.to_string_lossy();
+    if cmd.contains(raw.as_ref()) {
+        return true;
+    }
+    let Ok(canon) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    if cmd.contains(canon.to_string_lossy().as_ref()) {
+        return true;
+    }
+    cmd.split_whitespace()
+        .filter(|t| t.starts_with('/'))
+        .filter_map(|t| std::fs::canonicalize(t).ok())
+        .any(|p| p.starts_with(&canon))
+}
+
+/// 끄려는 pid 가 control.json 을 쓴 그 프로세스인가 — 실행 줄이 dir(설치 폴더 bin/)의 파일이고,
 /// control.json 을 쓴 때(info_written_at)보다 먼저 켜졌어야 한다(늦게 켜졌으면 그 프로세스는 끝났고 pid 가 다시 쓰였다).
 #[cfg(unix)]
-pub fn same_process(pid: u32, path_part: &str, info_written_at: u64) -> bool {
+pub fn same_process(pid: u32, dir: &Path, info_written_at: u64) -> bool {
     let Ok(o) = std::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "etime=", "-o", "command="])
         .output()
@@ -88,12 +108,12 @@ pub fn same_process(pid: u32, path_part: &str, info_written_at: u64) -> bool {
     };
     let started = crate::now().saturating_sub(elapsed);
     // 초 단위로 반올림되는 틈을 5초 둔다
-    cmd.contains(path_part) && started <= info_written_at.saturating_add(5)
+    cmd_in_dir(cmd, dir) && started <= info_written_at.saturating_add(5)
 }
 
 /// Windows: 실행 경로 · 시작 시각을 값싸게 볼 길이 없어 살아 있는지만 본다(설계 11-4 수동 확인)
 #[cfg(windows)]
-pub fn same_process(pid: u32, _path_part: &str, _info_written_at: u64) -> bool {
+pub fn same_process(pid: u32, _dir: &Path, _info_written_at: u64) -> bool {
     pid_alive(pid)
 }
 
@@ -108,10 +128,10 @@ mod tests {
         let pid = c.id();
         std::thread::sleep(Duration::from_millis(300));
         let now = crate::now();
-        let ok = same_process(pid, "sleep", now);
-        let wrong_path = same_process(pid, "/no/such/bin/pes-bridge", now);
+        let ok = same_process(pid, Path::new("sleep"), now);
+        let wrong_path = same_process(pid, Path::new("/no/such/bin/pes-bridge"), now);
         // control.json 이 이 프로세스가 켜지기 100초 전에 쓰였다 = 그때의 프로세스는 끝났고 pid 가 다시 쓰였다
-        let reused = same_process(pid, "sleep", now.saturating_sub(100));
+        let reused = same_process(pid, Path::new("sleep"), now.saturating_sub(100));
         let _ = c.kill();
         let _ = c.wait();
         assert!(ok, "같은 프로세스를 알아보지 못함");
