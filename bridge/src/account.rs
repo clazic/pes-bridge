@@ -154,32 +154,48 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-/// 이 키가 누구인지(GET /mcp/me) — 받지 않으면(401 · 연결 오류) None
-pub async fn who(http: &reqwest::Client, base: &str, key: &str) -> Option<Value> {
-    ask_me(http, base, key).await.ok()
+/// GET /mcp/me 의 답 — PES 가 이 키를 받는지
+#[derive(Debug)]
+pub enum Me {
+    /// 받는다 — 누구인지(id 가 있는 JSON)
+    Ok(Value),
+    /// 받지 않는다(401) — 확실히 끊겼다
+    Rejected,
+    /// 답을 받지 못했다(닿지 않음 · 5xx · 401 아닌 거절 · 읽지 못함) — 끊겼는지 모른다. 까닭
+    Unreachable(String),
 }
 
-/// 이 키가 누구인지(GET /mcp/me). 실패면 HTTP 상태(0 = 닿지 않음 · 답을 읽지 못함)
-pub async fn ask_me(
-    http: &reqwest::Client,
-    base: &str,
-    key: &str,
-) -> std::result::Result<Value, u16> {
-    let r = http
+/// 이 키가 누구인지(GET /mcp/me) — 받지 않거나 답을 받지 못하면 None
+pub async fn who(http: &reqwest::Client, base: &str, key: &str) -> Option<Value> {
+    match ask_me(http, base, key).await {
+        Me::Ok(v) => Some(v),
+        Me::Rejected | Me::Unreachable(_) => None,
+    }
+}
+
+/// 이 키가 누구인지(GET /mcp/me)
+pub async fn ask_me(http: &reqwest::Client, base: &str, key: &str) -> Me {
+    let r = match http
         .get(format!("{base}/mcp/me"))
         .bearer_auth(key)
         .send()
         .await
-        .map_err(|_| 0u16)?;
+    {
+        Ok(r) => r,
+        Err(e) => return Me::Unreachable(format!("닿지 않음: {e}")),
+    };
     let status = r.status();
+    if status.as_u16() == 401 {
+        return Me::Rejected;
+    }
     if !status.is_success() {
-        return Err(status.as_u16());
+        return Me::Unreachable(format!("HTTP {}", status.as_u16()));
     }
-    let v: Value = r.json().await.map_err(|_| 0u16)?;
-    if v.get("id").is_none_or(Value::is_null) {
-        return Err(0);
+    match r.json::<Value>().await {
+        Ok(v) if v.get("id").is_some_and(|x| !x.is_null()) => Me::Ok(v),
+        Ok(_) => Me::Unreachable("답에 사용자 번호가 없어요".to_string()),
+        Err(e) => Me::Unreachable(format!("답을 읽지 못함: {e}")),
     }
-    Ok(v)
 }
 
 /// 쓸 계정 — want(번호, 예: a2)를 주면 그것, 없으면 번호가 가장 작은 계정

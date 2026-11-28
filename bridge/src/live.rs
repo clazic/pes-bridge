@@ -2,7 +2,7 @@
 //! 시간마다 돌지 않는다. 붙을 때 한 번 밀린 일(라운드 · 채팅 · 다듬기)을 확인한다.
 //! 알림 갈래: 「<slug> chat」 → 채팅, 「<slug> polish」 → 다듬기, 「<slug> rag」(내 자료 다듬기)는 옮기지 않아 무시, 그 밖은 라운드.
 use crate::log::line;
-use crate::pes::Pes;
+use crate::pes::{MeStatus, Pes};
 use crate::updater::{Required, Updater};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -113,51 +113,71 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
 }
 
 /// 끊기면 다시 붙는다(1초 ~ 60초, 막혔거나 판이 낮으면 10분 — 판이 낮으면 업데이터에 「지금 확인」을 부탁한다).
-/// 붙지 못했을 때 PES 가 이 키를 받지 않으면(401) 토큰을 갱신해 보고, 안 되면(다른 곳에서 새로 「허용」했거나 연결 취소)
-/// 죽은 키로 두드리지 않는다 — 다시 붙이라고 한 번 알리고 10분마다만 본다(Node 브리지 failed 와 같다).
+/// 붙지 못했을 때 PES 가 이 키를 받지 않으면(401) 토큰을 한 번 갱신해 보고, 안 되면(갱신 거절 · 갱신한 토큰도 401 ·
+/// 다른 곳에서 새로 「허용」했거나 연결 취소) 죽은 키로 두드리지 않는다 — 다시 붙이라고 한 번 알리고 10분마다만 본다(Node 브리지 failed 와 같다).
 pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>) {
     let mut retry: u32 = 0;
     let mut dead = false;
+    // 바로 앞에서 401 때문에 토큰을 갱신했다 — 또 401 이면 갱신을 되풀이하지 않고 죽은 것으로 본다
+    let mut refreshed = false;
     loop {
-        let wait = match once(pes, machine, &tx).await {
+        let err = match once(pes, machine, &tx).await {
             Ok(w) => {
                 retry = 0;
                 dead = false;
-                w
+                refreshed = false;
+                tokio::time::sleep(w).await;
+                continue;
             }
-            Err(e) if e.is::<Required>() => {
-                if let Some(r) = e.downcast_ref::<Required>() {
-                    updater.report(pes, r).await;
-                }
+            Err(e) => e,
+        };
+        let err = match err.downcast::<Required>() {
+            Ok(r) => {
+                updater.report(pes, &r).await;
                 retry = 0;
-                Duration::from_secs(600)
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                continue;
             }
-            Err(e) if let (401, stale) = pes.me_status().await => {
-                if !pes.account.uses_file_key()
-                    && pes
+            Err(e) => e,
+        };
+        let status = if err.downcast_ref::<crate::account::Rejected>().is_some() {
+            // 키를 찾다 갱신이 거절됐다 — PES 에 다시 묻지 않는다(물으면 또 갱신한다)
+            MeStatus::Rejected(None)
+        } else {
+            pes.me_status().await
+        };
+        let wait = match status {
+            MeStatus::Rejected(stale) => {
+                let again = match stale {
+                    Some(stale) if !refreshed && !pes.account.uses_file_key() => pes
                         .account
                         .refresh_now(pes.http(), &pes.base, &stale)
                         .await
-                        .is_ok()
-                {
+                        .is_ok_and(|k| k != stale),
+                    _ => false,
+                };
+                if again {
+                    refreshed = true;
                     retry = 0;
                     Duration::from_secs(1)
                 } else {
                     if !dead {
                         line(&format!(
-                            "[{}] PES 가 이 연결을 받지 않아요(401) — 다른 곳에서 새로 「허용」했거나 연결이 취소됐어요. 이 계정은 다시 붙여야 해요: pes-bridge --remove {} 뒤 --add. 10분마다 다시 확인해요. ({e:#})",
+                            "[{}] PES 가 이 연결을 받지 않아요(401) — 다른 곳에서 새로 「허용」했거나 연결이 취소됐어요. 이 계정은 다시 붙여야 해요: pes-bridge --remove {} 뒤 --add. 10분마다 다시 확인해요. ({err:#})",
                             pes.account.id, pes.account.id
                         ));
                     }
                     dead = true;
+                    // 10분 뒤에는 한 번 더 갱신해 볼 수 있다(그사이 PES 쪽이 풀렸을 수 있다)
+                    refreshed = false;
                     Duration::from_secs(600)
                 }
             }
-            Err(e) => {
+            MeStatus::Ok | MeStatus::Unreachable(_) => {
                 let w = Duration::from_secs(60.min(1u64 << retry.min(6)));
                 retry += 1;
                 line(&format!(
-                    "[{}] {e:#} — {}초 뒤 다시",
+                    "[{}] {err:#} — {}초 뒤 다시",
                     pes.account.id,
                     w.as_secs()
                 ));
@@ -184,5 +204,83 @@ mod tests {
             route("p1 research"),
             Some(Work::Round("p1 research".to_string()))
         );
+    }
+}
+
+#[cfg(test)]
+mod dead_key {
+    //! 죽은 연결(토큰 갱신 거절 · 갱신해도 401)이면 두드리지 않는다 — 1초마다 갱신을 되풀이하던 회귀(FIX-t23-t24-2 ticket-23 1)
+    use super::*;
+    use crate::account::Account;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 가짜 PES — /oauth/token(갱신) 부른 수를 센다. reject: 갱신을 거절(400 invalid_grant), 아니면 새 토큰을 주지만 PES 는 그 토큰도 받지 않는다(401)
+    async fn fake(reject: bool) -> anyhow::Result<(String, Arc<AtomicUsize>)> {
+        let n = Arc::new(AtomicUsize::new(0));
+        // clone: Arc — 서버 작업과 시험이 같은 셈을 본다
+        let n2 = Arc::clone(&n);
+        let app = axum::Router::new()
+            .route(
+                "/oauth/token",
+                axum::routing::post(move || {
+                    let n = Arc::clone(&n2);
+                    async move {
+                        let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+                        if reject {
+                            (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant" })))
+                        } else {
+                            (axum::http::StatusCode::OK, axum::Json(json!({ "access_token": format!("acc-{k}"), "refresh_token": format!("ref-{k}"), "expires_in": 604800 })))
+                        }
+                    }
+                }),
+            )
+            .fallback(|| async { axum::http::StatusCode::UNAUTHORIZED });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", l.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        Ok((base, n))
+    }
+
+    async fn refreshes_in_3s(reject: bool, exp: i64) -> anyhow::Result<usize> {
+        let (base, n) = fake(reject).await?;
+        let d = tempfile::tempdir()?;
+        let dir = d.path().join("a1");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("token.json"),
+            json!({ "client_id": "cid", "access": "acc-0", "refresh": "ref-0", "exp": exp })
+                .to_string(),
+        )?;
+        let pes = Pes::new(
+            base,
+            Account {
+                id: "a1".to_string(),
+                dir,
+            },
+        )?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let up = Updater::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), run(&pes, "m", &up, tx)).await;
+        Ok(n.load(Ordering::SeqCst))
+    }
+
+    /// 만료된 토큰 + 갱신 거절 → 한 번 알리고 10분 기다린다(예전: 1초마다 갱신을 두 번씩)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_refresh_does_not_loop() -> anyhow::Result<()> {
+        let n = refreshes_in_3s(true, crate::time::now_ms() - 1000).await?;
+        assert!(n <= 1, "갱신을 되풀이하지 않아요: {n}번");
+        Ok(())
+    }
+
+    /// 갱신은 되지만 새 토큰도 401 → 한 번만 갱신해 보고 죽은 것으로(예전: 1초마다 갱신)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refreshed_but_still_401_does_not_loop() -> anyhow::Result<()> {
+        let n = refreshes_in_3s(false, crate::time::now_ms() + 3 * 86_400_000).await?;
+        assert!(n <= 1, "갱신을 되풀이하지 않아요: {n}번");
+        Ok(())
     }
 }

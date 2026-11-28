@@ -297,10 +297,9 @@ async fn who_is(sh: &Shared, acc: &Account) -> Who {
         Err(e) => return Who::Unsure(format!("{e:#}")),
     };
     match account::ask_me(&sh.http, &sh.base, &key).await {
-        Ok(me) => Who::Me(me),
-        Err(401) => Who::Dead,
-        Err(0) => Who::Unsure("닿지 않음".to_string()),
-        Err(s) => Who::Unsure(format!("HTTP {s}")),
+        account::Me::Ok(me) => Who::Me(me),
+        account::Me::Rejected => Who::Dead,
+        account::Me::Unreachable(why) => Who::Unsure(why),
     }
 }
 

@@ -13,6 +13,17 @@ use tokio::sync::Mutex;
 
 pub const VERSION: &str = concat!("rust-", env!("CARGO_PKG_VERSION"));
 
+/// 알림에 붙지 못했을 때 이 연결이 살아 있는지(Pes::me_status)
+#[derive(Debug, PartialEq, Eq)]
+pub enum MeStatus {
+    /// PES 가 키를 받는다 — 끊긴 까닭은 다른 데 있다
+    Ok,
+    /// PES 가 받지 않는다. Some(키) = 그 키가 401(갱신해 볼 수 있다), None = 토큰 갱신이 이미 거절됐다(다시 붙여야 한다)
+    Rejected(Option<String>),
+    /// 답을 받지 못했다 — 끊겼는지 모른다. 까닭
+    Unreachable(String),
+}
+
 pub struct Pes {
     http: reqwest::Client,
     pub base: String,
@@ -84,22 +95,21 @@ impl Pes {
         self.account.key_leased(&self.http, &self.base).await
     }
 
-    /// GET /mcp/me 의 HTTP 상태(0 = 닿지 않음)와 물은 키 — 알림에 붙지 못했을 때 키가 죽었는지 본다
-    pub async fn me_status(&self) -> (u16, String) {
-        let Ok(key) = self.key().await else {
-            return (401, String::new());
+    /// 알림에 붙지 못했을 때 키가 죽었는지 본다(GET /mcp/me). 키를 찾다 갱신이 거절됐으면 Rejected(None) —
+    /// 다시 갱신해 볼 토큰이 없다. PES 가 그 키를 401 로 받지 않으면 Rejected(Some(그 키))
+    pub async fn me_status(&self) -> MeStatus {
+        let key = match self.key().await {
+            Ok(k) => k,
+            Err(e) if e.downcast_ref::<crate::account::Rejected>().is_some() => {
+                return MeStatus::Rejected(None);
+            }
+            Err(e) => return MeStatus::Unreachable(format!("{e:#}")),
         };
-        let st = match self
-            .http
-            .get(format!("{}/mcp/me", self.base))
-            .bearer_auth(&key)
-            .send()
-            .await
-        {
-            Ok(r) => r.status().as_u16(),
-            Err(_) => 0,
-        };
-        (st, key)
+        match crate::account::ask_me(&self.http, &self.base, &key).await {
+            crate::account::Me::Ok(_) => MeStatus::Ok,
+            crate::account::Me::Rejected => MeStatus::Rejected(Some(key)),
+            crate::account::Me::Unreachable(why) => MeStatus::Unreachable(why),
+        }
     }
 
     async fn rpc(&self, key: &str, method: &str, params: Value) -> Result<Value> {
