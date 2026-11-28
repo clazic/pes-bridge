@@ -11,6 +11,9 @@
 //!   `check --now` 를 따로 된 프로세스 묶음으로 띄운다.
 //! - 업데이터가 없으면 로그만 남긴다.
 //!
+//! 깨우기 전에 업데이터 run 폴더에 「지금 확인」 표시(run/check-now, 빈 파일 0600)를 쓴다 — 업데이터는 그 표시가 있으면
+//! 흩기(0~300초) 없이 바로 확인하고 지운다(ticket-24). 표시가 없으면 kickstart 로 깨워도 업데이터는 흩기를 탄다.
+//!
 //! 같은 최소 판으로는 30분에 한 번만 부탁한다(업데이터도 30분마다 스스로 돈다). 계정이 여럿이어도 컴퓨터에 하나(Shared).
 use crate::log::{Event, line};
 use crate::pes::{Pes, VERSION};
@@ -156,13 +159,62 @@ impl Updater {
     }
 }
 
-/// 업데이터 실행 파일 자리(업데이터 update-core layout 과 같다): PES_UPDATE_HOME, 없으면 홈/.pes/bridge → bin/pes-bridge-update
+/// 업데이터 설치 폴더(업데이터 update-core Layout::from_env 와 같다): PES_UPDATE_HOME, 없으면 홈/.pes/bridge
+fn update_root() -> Option<PathBuf> {
+    match std::env::var_os("PES_UPDATE_HOME").filter(|v| !v.is_empty()) {
+        Some(h) => Some(PathBuf::from(h)),
+        None => Some(crate::paths::home_dir()?.join(".pes").join("bridge")),
+    }
+}
+
+/// 업데이터 실행 파일 자리(update-core Layout::updater_bin): 설치 폴더/bin/pes-bridge-update
 fn updater_exe() -> Option<PathBuf> {
-    let root = match std::env::var_os("PES_UPDATE_HOME").filter(|v| !v.is_empty()) {
-        Some(h) => PathBuf::from(h),
-        None => crate::paths::home_dir()?.join(".pes").join("bridge"),
-    };
-    Some(root.join("bin").join(format!("pes-bridge-update{EXE}")))
+    Some(
+        update_root()?
+            .join("bin")
+            .join(format!("pes-bridge-update{EXE}")),
+    )
+}
+
+/// 「지금 확인」 표시 파일 이름 — 업데이터 run 폴더(브리지와 업데이터가 같이 쓰는 곳, control.json 옆).
+/// update-core layout.rs 의 같은 이름 상수 · Layout::check_now() 와 짝(ticket-24)
+pub const CHECK_NOW: &str = "check-now";
+
+/// 「지금 확인」 표시 파일 자리: 설치 폴더/run/check-now (macOS ~/.pes/bridge/run/check-now,
+/// Windows %USERPROFILE%\.pes\bridge\run\check-now)
+pub fn check_now() -> Option<PathBuf> {
+    Some(update_root()?.join("run").join(CHECK_NOW))
+}
+
+/// 「지금 확인」 표시를 쓴다(빈 파일, 있으면 덮어씀, 0600). 업데이터는 이 파일을 보면 흩기(0~300초) 없이 바로 확인하고 지운다 —
+/// launchd kickstart · 작업 스케줄러로 깨우면 업데이터는 평소처럼 흩기를 타기 때문이다. run 폴더가 없으면 0700 으로 만든다
+fn mark_check_now() -> Result<PathBuf, String> {
+    let p = check_now().ok_or_else(|| "홈 폴더를 찾지 못했어요".to_string())?;
+    if let Some(dir) = p.parent()
+        && !dir.is_dir()
+    {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(dir)
+            .map_err(|e| format!("{} 를 만들지 못했어요: {e}", dir.display()))?;
+    }
+    crate::paths::write_private(&p, b"")
+        .map_err(|e| format!("{} 를 쓰지 못했어요: {e:#}", p.display()))?;
+    Ok(p)
+}
+
+/// 깨우기 바로 앞 — 표시를 쓰지 못해도 깨운다(그때는 흩기를 타고 늦게 확인한다)
+fn mark_before_wake() {
+    if let Err(why) = mark_check_now() {
+        line(&format!(
+            "업데이터 「지금 확인」 표시를 쓰지 못했어요 — {why} (업데이터가 0~5분 뒤에 확인해요)"
+        ));
+    }
 }
 
 /// 업데이터에 부탁한다 → 어떻게 했는지, 못 했으면 까닭
@@ -180,6 +232,7 @@ async fn ask() -> Result<String, String> {
     let exe = updater_exe()
         .filter(|p| p.is_file())
         .ok_or_else(|| "이 컴퓨터에 업데이터(pes-bridge-update)가 없어요".to_string())?;
+    mark_before_wake();
     #[cfg(windows)]
     {
         match schtasks_run().await {
@@ -236,6 +289,7 @@ async fn kickstart() -> Result<Option<String>, String> {
         .filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("/bin/launchctl"), PathBuf::from);
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    mark_before_wake();
     run_quiet(tokio::process::Command::new(&launchctl).args(["kickstart", &target])).await?;
     Ok(Some(format!("launchctl kickstart {target}")))
 }

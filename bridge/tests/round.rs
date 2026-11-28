@@ -1745,6 +1745,16 @@ async fn wait_lines(p: &Path, n: usize, secs: u64) -> bool {
     false
 }
 
+/// 업데이터 run 폴더의 「지금 확인」 표시: 빈 파일 · 0600(브리지가 쓰고 업데이터가 읽고 지운다)
+#[cfg(unix)]
+fn assert_check_now(p: &Path) -> R<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let m = std::fs::metadata(p).map_err(|e| format!("{} 이 없어요: {e}", p.display()))?;
+    assert_eq!(m.len(), 0, "빈 파일이에요");
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
 /// 컴퓨터 확인(/mcp/computer)에서 판이 낮다 → 안내를 로그 · 작업 로그에 남기고 업데이터에 check --now 를 한 번 부탁, 알림에는 붙지 않는다
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -1755,11 +1765,21 @@ async fn update_required_at_computer_asks_updater() -> R<()> {
     })
     .await?;
     let (upd, calls) = fake_updater(&e)?;
+    // 지난번 표시가 남아 있다(남이 읽을 수 있는 권한) — 덮어써야 한다
+    let check_now = upd.join("run").join("check-now");
+    std::fs::create_dir_all(upd.join("run"))?;
+    std::fs::write(&check_now, "old")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&check_now, std::fs::Permissions::from_mode(0o644))?;
+    }
     let out = e.home.path().join("bridge-out.log");
     let upd = upd.to_string_lossy().into_owned();
     let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
     let asked = wait_lines(&calls, 1, 30).await;
     let logged = wait_for(&e.st, 10, |f| has_log(f, "bridge_update_required")).await;
+    // 「지금 확인」 표시(업데이터가 흩기 없이 바로 확인하고 지운다 — ticket-24) — 빈 파일, 0600
+    assert_check_now(&check_now)?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let log = std::fs::read_to_string(&out).unwrap_or_default();
     let tries = lock(&e.st).live_tries;
@@ -1879,6 +1899,7 @@ async fn update_required_kicks_launchd_updater() -> R<()> {
         &[("PES_UPDATE_HOME", &upd), ("PES_LAUNCHCTL", &lc)],
     )?;
     let kicked = wait_lines(&kicks, 1, 30).await;
+    assert_check_now(&Path::new(&upd).join("run").join("check-now"))?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let log = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = child.kill().await;
@@ -1928,6 +1949,10 @@ async fn update_required_without_updater_only_logs() -> R<()> {
         "{log}"
     );
     assert_eq!(ev.pointer("/detail/asked"), Some(&Value::Bool(false)));
+    assert!(
+        !Path::new(&none).join("run").exists(),
+        "업데이터가 없으면 표시 파일도 쓰지 않아요"
+    );
     assert_eq!(ev.pointer("/detail/min"), Some(&json!(MIN_VER)));
     Ok(())
 }
