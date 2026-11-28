@@ -1,8 +1,8 @@
 //! 서비스 관리자(설계 3-3 · 11-1). 업데이터는 등록 내용(plist · 작업)을 바꾸지 않고, 끝난 브리지를 다시 켜는 일만 한다.
 //! - launchd: KeepAlive 가 끝난 이유와 상관없이 다시 켠다 — 업데이터는 기다리기만(빨리 켜지게 kickstart 를 한 번 부른다).
 //! - schtasks: 종료 코드 0 은 다시 켜지 않으므로 `schtasks /Run /TN "PES Bridge"` 로 직접 켠다.
-//! - direct: 업데이터가 bin/pes-bridge 를 직접 띄운다(자동 시험 · 손으로 돌릴 때).
-//! - keepalive: 다른 관리자가 끝난 브리지를 저절로 다시 켠다 — 업데이터는 아무것도 부르지 않고 기다리기만(launchd 흉내 시험).
+//! - direct: 업데이터가 bin/pes-bridge 를 직접 띄운다(자동 시험 — debug 빌드만).
+//! - keepalive: 다른 관리자가 끝난 브리지를 저절로 다시 켠다 — 업데이터는 아무것도 부르지 않고 기다리기만(launchd 흉내 시험 — debug 빌드만).
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +18,13 @@ pub const TASK_NAME: &str = "PES Bridge";
 
 impl Service {
     pub fn from_env() -> Self {
+        // 시험 값(direct · keepalive)은 debug 빌드만 듣는다 — 배포 빌드는 늘 그 OS 의 서비스 관리자
+        let test = cfg!(debug_assertions);
         match std::env::var("PES_UPDATE_SERVICE").as_deref() {
-            Ok("direct") => Service::Direct,
+            Ok("direct") if test => Service::Direct,
+            Ok("keepalive") if test => Service::Keepalive,
             Ok("launchd") => Service::Launchd,
             Ok("schtasks") => Service::Schtasks,
-            Ok("keepalive") => Service::Keepalive,
             _ if cfg!(windows) => Service::Schtasks,
             _ => Service::Launchd,
         }

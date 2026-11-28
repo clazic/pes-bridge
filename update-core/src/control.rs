@@ -319,10 +319,12 @@ pub async fn serve(ctrl: &Arc<Control>, layout: &Layout) -> anyhow::Result<Contr
 }
 
 /// 브리지가 끝날 때 — control.json 이 이 프로세스가 쓴 것이면 지운다(업데이터가 죽은 창구를 묻지 않게)
-pub fn remove_info(layout: &Layout) {
+/// 지우지 못하면 Err — 부르는 쪽이 기록한다(남은 기록은 업데이터가 pid · 시작 시각으로 거른다)
+pub fn remove_info(layout: &Layout) -> std::io::Result<()> {
     if read_info(layout).is_some_and(|i| i.pid == std::process::id()) {
-        let _ = std::fs::remove_file(layout.control_json());
+        std::fs::remove_file(layout.control_json())?;
     }
+    Ok(())
 }
 
 // ---- 업데이터 쪽 ----
@@ -463,6 +465,22 @@ mod tests {
         Ok(())
     }
 
+    /// (재검수 6) control.json 을 지우지 못하면 Err 로 알린다(브리지가 로그에 적는다)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_info_reports_failure() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let l = Layout::new(dir.path().to_path_buf());
+        let c = Control::new("rust-0.1.0");
+        serve(&c, &l).await?;
+        std::fs::set_permissions(l.run(), std::fs::Permissions::from_mode(0o500))?;
+        let r = remove_info(&l);
+        std::fs::set_permissions(l.run(), std::fs::Permissions::from_mode(0o700))?;
+        assert!(r.is_err(), "지우지 못했는데 Ok");
+        Ok(())
+    }
+
     /// 10. 브리지가 끝날 때 자기 control.json 만 지운다(다른 프로세스가 새로 쓴 것은 두고)
     #[tokio::test]
     async fn remove_own_info_only() -> anyhow::Result<()> {
@@ -471,11 +489,11 @@ mod tests {
         let c = Control::new("rust-0.1.0");
         serve(&c, &l).await?;
         assert!(l.control_json().is_file());
-        remove_info(&l);
+        remove_info(&l)?;
         assert!(!l.control_json().is_file(), "자기 control.json 이 남음");
         let other = ControlInfo { port: 1, token: "x".into(), pid: std::process::id().wrapping_add(1), version: "v".into(), started_at: 0 };
         crate::fsops::write_atomic(&l.control_json(), &serde_json::to_vec(&other)?, true)?;
-        remove_info(&l);
+        remove_info(&l)?;
         assert!(l.control_json().is_file(), "다른 프로세스의 control.json 을 지움");
         Ok(())
     }

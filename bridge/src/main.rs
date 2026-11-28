@@ -253,8 +253,10 @@ async fn main() -> ExitCode {
         }
     };
     // 끝날 때 자기 제어 창구 기록(run/control.json)을 지운다 — 업데이터가 죽은 창구를 묻거나 다시 쓰인 pid 를 끄지 않게
-    if let Some(l) = pes_update_core::layout::Layout::from_env() {
-        pes_update_core::control::remove_info(&l);
+    if let Some(l) = pes_update_core::layout::Layout::from_env()
+        && let Err(e) = pes_update_core::control::remove_info(&l)
+    {
+        line(&format!("제어 창구 기록(run/control.json)을 지우지 못했어요 — {e}"));
     }
     code
 }

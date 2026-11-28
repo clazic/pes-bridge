@@ -136,13 +136,6 @@ impl Fetcher {
             .map_err(|e| net(format!("파일 주소를 만들지 못했어요({name}): {e}")))
     }
 
-    /// 목록 옆 파일 주소(같은 릴리스 안)
-    pub fn sibling(&self, name: &str) -> Result<Url, Fail> {
-        self.manifest_url
-            .join(name)
-            .map_err(|e| net(format!("파일 주소를 만들지 못했어요({name}): {e}")))
-    }
-
     /// 작은 파일을 메모리로(목록 · 서명). etag 가 있으면 바뀌지 않았을 때 NotModified.
     pub async fn get_small(&self, u: &Url, max: u64, etag: Option<&str>) -> Result<Got, Fail> {
         let mut rq = self.http.get(u.as_str());

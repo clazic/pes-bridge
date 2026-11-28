@@ -869,6 +869,8 @@ mod t {
         let wf = std::fs::read_to_string(root.join(".github/workflows/release-build.yml"))?;
         ensure(!wf.contains("macos-13"), "release-build.yml 이 내려간 러너 macos-13 을 씀")?;
         ensure(wf.contains("macos-15-intel"), "release-build.yml 에 인텔 Mac 러너(macos-15-intel)가 없음")?;
+        let rc = std::fs::read_to_string(root.join("scripts/release-check.sh"))?;
+        ensure(rc.contains("set -euo pipefail"), "release-check.sh 가 set -euo pipefail 이 아님")?;
         Ok(())
     }
 
@@ -1101,6 +1103,36 @@ mod t {
         Ok(())
     }
 
+    /// (재검수 6) prev/version.txt 를 읽지 못하면 그 까닭(파일 오류)을 적는다 — 「판이 다르다」로 잘못 알리지 않는다
+    async fn u31_prev_version_unreadable(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        e.publish(k, "0.2.0", "die", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
+        std::fs::remove_file(l.prev_version())?;
+        let (code2, err2) = e.check_pes_up().await?;
+        ensure(code2 == 1 && err2.contains("prev/version.txt 를 읽지 못했어요"), &format!("파일 오류를 알리지 않음: {code2} {err2}"))?;
+        Ok(())
+    }
+
+    /// (재검수 6) 정리 단계가 bin 을 prev 로 되살렸는데 옛 판이 준비되지 않으면 말없이 넘어가지 않고 알린다(old_also_down 사건)
+    async fn u32_recover_old_not_ready(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
+        std::fs::remove_file(l.bridge_bin())?;
+        // 되살릴 옛 판이 켜자마자 죽는다
+        put_exe(&l.prev_bridge(), &script("fake-bridge", "0.1.0", "die")?)?;
+        let (_code2, err2) = e.check().await?;
+        ensure(err2.contains("recover fail old_also_down"), &format!("옛 판 준비 실패를 알리지 않음: {err2}"))?;
+        let n = e.state()?["events"].as_array().map_or(0, |a| a.iter().filter(|v| v["kind"] == "old_also_down").count());
+        ensure(n >= 1, "old_also_down 사건 없음")?;
+        Ok(())
+    }
+
     type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
 
     macro_rules! tests {
@@ -1116,7 +1148,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u28_check_now_marker, u29_running_without_control, u30_self_update_uses_resolved_release, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u28_check_now_marker, u29_running_without_control, u30_self_update_uses_resolved_release, u31_prev_version_unreadable, u32_recover_old_not_ready, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {
