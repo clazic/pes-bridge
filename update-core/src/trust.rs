@@ -1,5 +1,6 @@
 //! 믿는 공개 키(설계 6-3). 공개 키는 코드에 박는다 — 네트워크 · 설정 파일 · 환경변수에서 읽지 않는다.
-//! 예외: 시험 빌드(cargo 기능 `test-trust`)만 PES_UPDATE_TEST_PUBKEY 의 키를 하나 더 믿는다. 배포 빌드는 이 기능 없이 만든다.
+//! 예외: debug 빌드(cargo build · cargo test 기본)만 PES_UPDATE_TEST_PUBKEY 의 키를 하나 더 믿는다. 배포 빌드(--release)는 믿지 않는다.
+//! 예전에는 cargo 기능(test-trust)으로 켰는데, 시험의 dev-dependency 가 기능을 켜 같은 target 의 실행 파일까지 시험 빌드가 됐다(재검수 3).
 use crate::manifest::Manifest;
 use crate::reason::{Fail, Reason};
 use minisign_verify::{Error as SigError, PublicKey, Signature};
@@ -9,8 +10,8 @@ use minisign_verify::{Error as SigError, PublicKey, Signature};
 /// 운영 키를 만들면 공개 키 줄만 여기에 더한다.
 pub const PRODUCTION_KEYS: &[&str] = &[];
 
-/// 이 빌드가 시험 키를 믿을 수 있나
-pub const TEST_BUILD: bool = cfg!(feature = "test-trust");
+/// 이 빌드가 시험 키를 믿을 수 있나 — debug 빌드만(배포는 cargo build --release, scripts/release-check.sh 가 trust=production 을 확인)
+pub const TEST_BUILD: bool = cfg!(debug_assertions);
 
 pub struct Trust {
     keys: Vec<PublicKey>,
@@ -38,7 +39,7 @@ impl Trust {
     pub fn for_build() -> Result<Self, Fail> {
         #[allow(unused_mut)]
         let mut t = Self::production()?;
-        #[cfg(feature = "test-trust")]
+        #[cfg(debug_assertions)]
         if let Ok(k) = std::env::var("PES_UPDATE_TEST_PUBKEY") {
             t.keys.push(PublicKey::from_base64(k.trim()).map_err(|e| {
                 Fail::new(Reason::SigKeyUnknown, format!("시험 공개 키를 읽지 못했어요: {e}"))

@@ -802,7 +802,7 @@ mod t {
             let o = std::process::Command::new("sh").arg(&sh).arg(exe).output()?;
             Ok((o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
         };
-        // 이 시험이 쓰는 업데이터는 test-trust 로 빌드된 것 — 거부해야 한다
+        // 이 시험이 쓰는 업데이터는 debug 빌드(시험 키를 믿음) — 거부해야 한다
         let (c1, o1) = run(Path::new(env!("CARGO_BIN_EXE_pes-bridge-update")))?;
         ensure(c1 != 0 && o1.contains("trust=test"), &format!("시험 빌드를 받아 줌: {c1} {o1}"))?;
         let dir = tempfile::tempdir()?;
@@ -820,6 +820,20 @@ mod t {
         let silent = fake("silent", "")?;
         let (c4, _) = run(&silent)?;
         ensure(c4 != 0, "--build-info 가 없는 실행 파일을 받아 줌")?;
+        Ok(())
+    }
+
+    /// (재검수 3) 시험 키를 믿는 빌드가 기능(test-trust) 통합으로 배포 빌드에 섞이지 않게 — 기능을 없애고 debug 빌드에서만 믿는다.
+    /// 배포 워크플로는 살아 있는 러너만 쓴다(macos-13 은 GitHub 에서 내려감)
+    async fn release_config(_k: &Keys) -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| anyhow!("저장소 뿌리"))?;
+        for m in ["Cargo.toml", "update/Cargo.toml", "update-core/Cargo.toml", "bridge/Cargo.toml"] {
+            let t = std::fs::read_to_string(root.join(m))?;
+            ensure(!t.contains("test-trust"), &format!("{m} 에 시험 기능 test-trust 가 남음"))?;
+        }
+        let wf = std::fs::read_to_string(root.join(".github/workflows/release-build.yml"))?;
+        ensure(!wf.contains("macos-13"), "release-build.yml 이 내려간 러너 macos-13 을 씀")?;
+        ensure(wf.contains("macos-15-intel"), "release-build.yml 에 인텔 Mac 러너(macos-15-intel)가 없음")?;
         Ok(())
     }
 
@@ -988,7 +1002,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {

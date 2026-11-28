@@ -13,14 +13,15 @@ jobs:
       matrix:
         include:
           - { os: macos-14, platform: macos-aarch64, exe: "" }
-          - { os: macos-13, platform: macos-x86_64, exe: "" }
+          # 예전 인텔 러너(macOS 13)는 GitHub 에서 내려갔다 — 인텔 Mac 은 macos-15-intel
+          - { os: macos-15-intel, platform: macos-x86_64, exe: "" }
           - { os: windows-latest, platform: windows-x86_64, exe: ".exe" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: 배포 빌드(시험 기능 없이)
         shell: bash
-        # cargo test · --all-targets 를 이 작업에서 돌리지 않는다 — 시험용 기능(test-trust)이 켜진 빌드가 섞이지 않게
+        # 시험 키는 debug 빌드만 믿는다 — 배포는 --release 로만 만들고 아래 검사가 trust=production 을 확인한다
         run: cargo build --release --locked -p pes-bridge -p pes-bridge-update
       - name: 배포 검사(trust=production · production_keys>=1)
         shell: bash

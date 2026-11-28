@@ -6,10 +6,6 @@ description = "PES 브리지 업데이트 공용 라이브러리 — 목록 파�
 license = "MIT"
 publish = false
 
-[features]
-# 시험 빌드에만: PES_UPDATE_TEST_PUBKEY 의 공개 키를 하나 더 믿고, 시험용 멈춤 지점을 켠다. 배포 빌드에는 넣지 않는다.
-test-trust = []
-
 [dependencies]
 anyhow = "1"
 axum = "0.8"
