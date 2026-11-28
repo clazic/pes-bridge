@@ -63,7 +63,7 @@ fn parse_etime(s: &str) -> Option<u64> {
     for part in rest.split(':') {
         secs = secs.checked_mul(60)?.checked_add(part.parse::<u64>().ok()?)?;
     }
-    Some(days * 86_400 + secs)
+    days.checked_mul(86_400)?.checked_add(secs)
 }
 
 /// 실행 줄이 dir(설치 폴더 bin/) 의 파일을 가리키나 — 글자 그대로, 또는 정규화한 경로로(/var 와 /private/var,
@@ -111,10 +111,59 @@ pub fn same_process(pid: u32, dir: &Path, info_written_at: u64) -> bool {
     cmd_in_dir(cmd, dir) && started <= info_written_at.saturating_add(5)
 }
 
-/// Windows: 실행 경로 · 시작 시각을 값싸게 볼 길이 없어 살아 있는지만 본다(설계 11-4 수동 확인)
+/// Windows: PowerShell 로 실행 경로 · 시작 시각(유닉스 초)을 읽어 같은 조건으로 본다. 못 읽으면 같다고 보지 않는다(끄지 않는다)
 #[cfg(windows)]
-pub fn same_process(pid: u32, _dir: &Path, _info_written_at: u64) -> bool {
-    pid_alive(pid)
+pub fn same_process(pid: u32, dir: &Path, info_written_at: u64) -> bool {
+    let script = format!(
+        "$p = Get-Process -Id {pid} -ErrorAction Stop; $p.Path; [DateTimeOffset]::new($p.StartTime).ToUnixTimeSeconds()"
+    );
+    let Ok(o) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+    else {
+        return false;
+    };
+    if !o.status.success() {
+        return false;
+    }
+    let out = String::from_utf8_lossy(&o.stdout);
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (Some(path), Some(started)) = (lines.next(), lines.next().and_then(|s| s.parse::<u64>().ok())) else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let in_dir = canon(Path::new(path)).to_string_lossy().to_lowercase().starts_with(&canon(dir).to_string_lossy().to_lowercase());
+    in_dir && started <= info_written_at.saturating_add(5)
+}
+
+/// 이 실행 파일(exe)로 돌고 있는 프로세스 pid 들(자기 자신 빼고) — 제어 창구 없이 켜져 있는 브리지를 알아보려고.
+/// 실행 줄의 경로 조각을 정규화해 exe 와 같은 파일인지 본다
+#[cfg(unix)]
+pub fn running_exe(exe: &Path) -> Vec<u32> {
+    let Ok(want) = std::fs::canonicalize(exe) else {
+        return Vec::new();
+    };
+    let Ok(o) = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+        return Vec::new();
+    };
+    let me = std::process::id();
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (pid, cmd) = l.trim().split_once(char::is_whitespace)?;
+            let pid = pid.parse::<u32>().ok().filter(|p| *p != me)?;
+            cmd.split_whitespace()
+                .filter(|t| t.starts_with('/'))
+                .any(|t| std::fs::canonicalize(t).is_ok_and(|p| p == want))
+                .then_some(pid)
+        })
+        .collect()
+}
+
+/// Windows: 실행 경로로 프로세스를 값싸게 찾을 길이 없어 빈 목록(설계 11-4 수동 확인)
+#[cfg(windows)]
+pub fn running_exe(_exe: &Path) -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(all(test, unix))]
@@ -138,6 +187,13 @@ mod tests {
         assert!(!wrong_path, "실행 경로가 다른데 같다고 봄");
         assert!(!reused, "시작 시각이 control.json 보다 늦은데 같다고 봄");
         Ok(())
+    }
+
+    /// (재검수 6) ps 경과 시간이 터무니없이 커도 넘치지 않는다(None)
+    #[test]
+    fn etime_does_not_overflow() {
+        assert_eq!(parse_etime("1-02:03:04"), Some(86_400 + 2 * 3600 + 3 * 60 + 4));
+        assert_eq!(parse_etime("99999999999999999-00:00:01"), None);
     }
 }
 

@@ -1074,6 +1074,33 @@ mod t {
         Ok(())
     }
 
+    /// (재검수 6) 브리지가 켜져 있는데 제어 창구가 없으면(열지 못함 · control.json 없음) 「꺼져 있음」으로 보고 바꾸지 않는다 — 쉬는지 물을 수 없으니 기다린다
+    async fn u29_running_without_control(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        std::fs::remove_file(l.control_json())?;
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let (code, err) = e.check().await?;
+        ensure(code == 2 && err.contains("no_response"), &format!("켜져 있는 브리지를 꺼진 것으로 봄: {code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.1.0", "제어 창구 없이 bin 을 바꿈")?;
+        ensure(e.old.is_some_and(pes_update_core::proc::pid_alive), "옛 브리지가 끝남")?;
+        Ok(())
+    }
+
+    /// (재검수 6) 업데이터 자신 갱신은 업데이터가 서명을 확인할 때 따라간 릴리스 주소를 쓴다 — latest 를 다시 따라가 다른 릴리스와 섞지 않는다
+    async fn u30_self_update_uses_resolved_release(k: &Keys) -> Result<()> {
+        let mut e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "ok", Pub { updater: Some(("0.2.0", "ok")), ..Pub::default() })?;
+        e.url = format!("{}latest/manifest.json", e.base);
+        let (code, err) = e.check().await?;
+        ensure(code == 0, &format!("{code} {err}"))?;
+        // 이제 latest 는 없는 릴리스(v3)를 가리킨다
+        let trust = Trust::from_keys(&[&e.pk]).map_err(|f| anyhow!("{f}"))?;
+        let o = update_updater(&e.layout(), &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
+        ensure(o == UpdaterOutcome::Updated { from: "0.1.0".into(), to: "0.2.0".into() }, &format!("{o:?}"))?;
+        Ok(())
+    }
+
     type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
 
     macro_rules! tests {
@@ -1089,7 +1116,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u28_check_now_marker, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u28_check_now_marker, u29_running_without_control, u30_self_update_uses_resolved_release, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {

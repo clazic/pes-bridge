@@ -83,6 +83,10 @@ impl Layout {
     pub fn manifest_sig_cache(&self) -> PathBuf {
         self.state().join("manifest.json.minisig")
     }
+    /// 서명을 확인한 목록을 받은 실제 릴리스 주소(latest 를 따라간 것) — 업데이터 자신 갱신이 같은 릴리스에서 받는다
+    pub fn manifest_url_cache(&self) -> PathBuf {
+        self.state().join("manifest.url")
+    }
     pub fn etag_file(&self) -> PathBuf {
         self.state().join("manifest.etag")
     }

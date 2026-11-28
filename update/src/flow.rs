@@ -259,7 +259,8 @@ async fn check(r: &mut Run<'_>) -> Result<Outcome, Fail> {
     };
     // 서명을 확인한 것만 남긴다(브리지가 업데이터를 갱신할 때 서명을 다시 확인해 쓴다)
     let cache = write_atomic(&l.manifest_cache(), &mbytes, false)
-        .and_then(|()| write_atomic(&l.manifest_sig_cache(), sig.as_bytes(), false));
+        .and_then(|()| write_atomic(&l.manifest_sig_cache(), sig.as_bytes(), false))
+        .and_then(|()| write_atomic(&l.manifest_url_cache(), release.as_str().as_bytes(), false));
     if let Err(e) = cache {
         r.step("verify", "fail", Some(io_reason(&e)), &format!("확인한 목록을 저장하지 못했어요: {e}"));
     } else if let Some(t) = etag {
@@ -375,6 +376,15 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
                 return Outcome::wait(Reason::NoResponse, d);
             }
             Err(_) => {}
+        }
+    }
+    if old_pid.is_none() {
+        let pids = running_without_control(l).await;
+        if !pids.is_empty() {
+            // 켜져 있는데 제어 창구가 없다(열지 못함 등) — 꺼진 것으로 보고 바꾸면 쉬는지 묻지도 않고 바꾸게 된다
+            let d = format!("브리지가 켜져 있는데(pid {pids:?}) 제어 창구가 없어요 — 쉬는지 물을 수 없어 이번엔 바꾸지 않아요");
+            r.step("drain", "wait", Some(Reason::NoResponse), &d);
+            return Outcome::wait(Reason::NoResponse, d);
         }
     }
     if let (Some(c), Some(_)) = (&cl, old_pid) {
@@ -502,8 +512,21 @@ async fn replace_bridge(r: &mut Run<'_>, to: &str, cl: Option<&Client>, old_pid:
 }
 
 /// 끄려는 pid 가 control.json 을 쓴 브리지 프로세스인가(실행 경로가 설치 폴더 bin/ · control.json 보다 먼저 켜짐)
-fn ours(l: &Layout, info: &control::ControlInfo, pid: u32) -> bool {
-    pes_update_core::proc::same_process(pid, &l.bin(), info.started_at)
+async fn ours(l: &Layout, info: &control::ControlInfo, pid: u32) -> bool {
+    let dir = l.bin();
+    let at = info.started_at;
+    // ps · PowerShell 을 부르는 막는 호출 — async 일꾼을 막지 않게 따로
+    tokio::task::spawn_blocking(move || pes_update_core::proc::same_process(pid, &dir, at))
+        .await
+        .unwrap_or(false)
+}
+
+/// 제어 창구 없이 bin/pes-bridge 로 돌고 있는 프로세스
+async fn running_without_control(l: &Layout) -> Vec<u32> {
+    let exe = l.bridge_bin();
+    tokio::task::spawn_blocking(move || pes_update_core::proc::running_exe(&exe))
+        .await
+        .unwrap_or_default()
 }
 
 /// 브리지를 끝낸다 — drain 중이면 /control/exit, limit 안에 안 끝나면 프로세스를 끝낸다(control.json 을 쓴 그 프로세스일 때만).
@@ -530,7 +553,7 @@ async fn stop_bridge(l: &Layout, cl: Option<&Client>, pid: Option<u32>, limit: D
         Err(e) => format!("끝내라고 하지 못했어요({e})"),
     };
     match cl {
-        Some(c) if ours(l, &c.info, pid) => kill(pid),
+        Some(c) if ours(l, &c.info, pid).await => kill(pid),
         _ => {
             return Err(format!(
                 "옛 브리지(pid {pid})가 {why} — 이 설치(bin/)의 프로세스로 확인되지 않아 강제로 끄지 않았어요"
@@ -558,7 +581,7 @@ async fn stop_current(l: &Layout, limit: Duration) -> Result<(), String> {
             let _ = c.drain(60).await;
             stop_bridge(l, Some(&c), Some(h.pid), limit).await
         }
-        Err(_) if pid_alive(pid) && ours(l, &c.info, pid) => {
+        Err(_) if pid_alive(pid) && ours(l, &c.info, pid).await => {
             kill(pid);
             Ok(())
         }

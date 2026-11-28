@@ -49,7 +49,14 @@ pub async fn update_updater(layout: &Layout, trust: &Trust, manifest_url: &str) 
     let started = Instant::now();
     let f = Fetcher::new(manifest_url)?;
     let staged = layout.staged_updater(&to);
-    let release = f.resolve_release().await?;
+    // 업데이터가 목록을 받은 그 릴리스(state/manifest.url)에서 받는다 — latest 를 다시 따라가면 그사이 나온 다른 릴리스와 섞인다
+    let release = match std::fs::read_to_string(layout.manifest_url_cache())
+        .ok()
+        .and_then(|s| reqwest::Url::parse(s.trim()).ok())
+    {
+        Some(u) => u,
+        None => f.resolve_release().await?,
+    };
     f.download_checked(&Fetcher::sibling_of(&release, &p.updater.file)?, &staged, p.updater.size, &p.updater.sha256)
         .await?;
     // 미리 띄우기 — 판 글자 · --self-test
