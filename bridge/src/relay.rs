@@ -213,24 +213,6 @@ pub fn drop_domain_args(q: &str) -> String {
     }
 }
 
-fn replace_bytes(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() || hay.len() < from.len() {
-        return hay.to_vec();
-    }
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0;
-    while i < hay.len() {
-        if hay.get(i..i + from.len()) == Some(from) {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else if let Some(b) = hay.get(i) {
-            out.push(*b);
-            i += 1;
-        }
-    }
-    out
-}
-
 /// 응답에서 지울 것 — (실제 값, 자리표시). 그대로 · 주소 꼴
 pub fn secrets_of(pool: &Pool) -> Vec<(String, String)> {
     let mut v = Vec::new();
@@ -239,7 +221,10 @@ pub fn secrets_of(pool: &Pool) -> Vec<(String, String)> {
             (Some(k.key.as_str()), format!("__PES_KEY_{i}__")),
             (k.secret.as_deref(), format!("__PES_SECRET_{i}__")),
         ] {
-            if let Some(val) = val.filter(|x| x.len() >= crate::cli::MIN_SECRET) {
+            // 흔한 낱말 값(main 등)은 지우지 않는다 — 비밀이 될 수 없고, 지우면 보통 글이 망가진다(재검수 3 · 5)
+            if let Some(val) =
+                val.filter(|x| x.len() >= crate::cli::MIN_SECRET && !crate::cli::common_word(x))
+            {
                 // 그대로 · 주소 꼴(대 · 소문자 %xx) · JSON 이스케이프 — 이 컴퓨터 키 지우기(cli::scrub_list)와 같은 꼴
                 for f in crate::cli::forms(val) {
                     v.push((f, ph.to_string()));
@@ -254,7 +239,7 @@ pub fn secrets_of(pool: &Pool) -> Vec<(String, String)> {
 pub fn scrub_bytes(body: &[u8], secrets: &[(String, String)]) -> Vec<u8> {
     let mut b = body.to_vec();
     for (v, ph) in secrets {
-        b = replace_bytes(&b, v.as_bytes(), ph.as_bytes());
+        b = crate::cli::replace_secret(&b, v.as_bytes(), ph.as_bytes());
     }
     b
 }
@@ -794,6 +779,25 @@ mod tests {
         let out = scrub_bytes(b"a=KEY%2bzero%2f123 b=KEY+zero\\/123", &s);
         let t = String::from_utf8_lossy(&out);
         assert_eq!(t, "a=__PES_KEY_0__ b=__PES_KEY_0__");
+    }
+
+    /// (브리지 재검수 3 · 5) PES 키 값이 흔한 낱말이면 지우지 않고, 짧은 값은 낱말 전체로만 지운다
+    #[test]
+    fn common_and_short_pes_keys() {
+        let p = Pool {
+            keys: vec![ToolKey {
+                id: json!(1),
+                key: "main".to_string(),
+                secret: Some("Ab12".to_string()),
+            }],
+            extra: String::new(),
+        };
+        let s = secrets_of(&p);
+        let out = scrub_bytes(b"branch main, s=Ab12 xAb12y", &s);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "branch main, s=__PES_SECRET_0__ xAb12y"
+        );
     }
 
     #[test]

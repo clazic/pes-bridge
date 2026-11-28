@@ -114,11 +114,97 @@ fn sh_broken_download_keeps_old_binary() -> R<()> {
     Ok(())
 }
 
+/// (브리지 재검수 3 · 5) install.sh(시험 모드): PES_BRIDGE_BIN 을 복사하지 못하면 까닭을 알리고 임시 폴더를 지운다(예전: set -e 로 말없이 끝나 임시 폴더가 남음)
+#[cfg(target_os = "macos")]
+#[test]
+fn sh_copy_failure_explains_and_cleans_temp() -> R<()> {
+    let home = tempfile::tempdir()?;
+    let tmp = home.path().join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let out = std::process::Command::new("zsh")
+        .arg(repo().join("install.sh"))
+        .env("HOME", home.path())
+        .env("TMPDIR", &tmp)
+        .env("PES_BRIDGE_SRC", repo())
+        .env("PES_BRIDGE_BIN", home.path().join("no-such-bridge"))
+        .env("PES_BRIDGE_TEST", "1")
+        .env("PES_BRIDGE_SKIP_RUNTIME", "1")
+        .env_remove("PES_BRIDGE_CONF")
+        .output()?;
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("복사하지 못했어요"), "까닭을 알려요: {text}");
+    let left: Vec<_> = std::fs::read_dir(&tmp)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "임시 폴더가 남았어요: {left:?} / {text}");
+    Ok(())
+}
+
+/// install.ps1 본문에서 주석(# 줄 · 줄 끝 # · <# … #> 묶음)을 뺀 글 — 주석 속 낱말(예: 「--version 확인」)에 속지 않게
+fn ps1_code(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_block = false;
+    for l in s.lines() {
+        let mut rest = l;
+        let mut code = String::new();
+        loop {
+            if in_block {
+                match rest.find("#>") {
+                    Some(i) => {
+                        in_block = false;
+                        rest = &rest[i + 2..];
+                    }
+                    None => break,
+                }
+            } else if let Some(i) = rest.find("<#") {
+                code.push_str(&rest[..i]);
+                in_block = true;
+                rest = &rest[i + 2..];
+            } else {
+                code.push_str(rest);
+                break;
+            }
+        }
+        // 줄 끝 주석: 따옴표 밖의 # 부터(PowerShell 은 낱말 앞 # 만 주석이다 — 빈칸 · 줄 처음 뒤의 #)
+        let mut q: Option<char> = None;
+        let mut prev = ' ';
+        let mut cut = code.len();
+        for (i, c) in code.char_indices() {
+            match q {
+                Some(x) if c == x => q = None,
+                Some(_) => {}
+                None if c == '"' || c == '\'' => q = Some(c),
+                None if c == '#' && prev.is_whitespace() => {
+                    cut = i;
+                    break;
+                }
+                None => {}
+            }
+            prev = c;
+        }
+        out.push_str(&code[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn ps1_code_drops_comments() {
+    let s = "# --version 확인\n$a = 1 # --version\n<# 묶음\n --version #>\n& $f --version\n";
+    let c = ps1_code(s);
+    assert_eq!(c.matches("--version").count(), 1, "{c}");
+    assert!(c.contains("& $f --version"), "{c}");
+}
+
 /// install.ps1(글로 확인): 옛 판 끄기(Stop-Bridge)는 받기 · SHA-256 확인 · --version 확인 뒤, 바꾸기(Put-Bin) 앞이고,
 /// 바꾸기가 실패하면 옛 판을 다시 켠다(Start-OldBridge)
 #[test]
 fn ps1_stops_old_bridge_only_after_download_and_check() -> R<()> {
-    let s = std::fs::read_to_string(repo().join("install.ps1"))?;
+    // 주석 속 「--version」 등에 속지 않게 코드만 본다(재검수 3 · 5)
+    let s = ps1_code(&std::fs::read_to_string(repo().join("install.ps1"))?);
     let body = s
         .find("&{")
         .or_else(|| s.find("& {"))

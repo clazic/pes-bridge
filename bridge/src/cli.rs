@@ -169,13 +169,50 @@ pub fn check_args(tool: &str, args: &[String]) -> Result<(), String> {
 /// 지울 키 값의 가장 짧은 길이 — 이보다 짧으면 출력의 보통 글까지 지워진다
 pub const MIN_SECRET: usize = 4;
 
-/// 설정 값이 키로 보이나 — MIN_SECRET 자 이상, 빈칸 없음, 참 · 거짓 · 빈 값 낱말이 아님
+/// 이보다 짧은 키는 낱말 전체로만 지운다(앞뒤가 영문자 · 숫자에 붙어 있으면 다른 낱말의 일부로 본다)
+pub const SHORT_SECRET: usize = 8;
+
+/// 키 값으로 쓰이지만 출력의 보통 글에 흔한 낱말 — 키로 보지 않고 지우지도 않는다(「main」 등, 재검수 3 · 5).
+/// 이런 값은 비밀이 될 수 없으니 새어도 잃을 것이 없다
+const COMMON_WORDS: &[&str] = &[
+    "true", "false", "null", "none", "yes", "no", "on", "off", "main", "master", "default", "test",
+    "demo", "dev", "prod", "local", "admin", "user", "guest", "public", "private", "sample",
+    "example", "http", "https", "json", "yaml", "text", "auto", "free", "basic",
+];
+
+/// 흔한 낱말인가(대 · 소문자 가리지 않음)
+pub fn common_word(v: &str) -> bool {
+    COMMON_WORDS.iter().any(|w| v.eq_ignore_ascii_case(w))
+}
+
+/// 설정 값이 키로 보이나 — MIN_SECRET 자 이상, 빈칸 없음, 흔한 낱말(참 · 거짓 · main …)이 아님
 fn looks_secret(v: &str) -> bool {
-    v.len() >= MIN_SECRET
-        && !v.contains(char::is_whitespace)
-        && !["true", "false", "null", "none", "yes", "no"]
-            .iter()
-            .any(|w| v.eq_ignore_ascii_case(w))
+    v.len() >= MIN_SECRET && !v.contains(char::is_whitespace) && !common_word(v)
+}
+
+/// 키 값을 바꿔 넣는다 — SHORT_SECRET 자보다 짧으면 앞뒤가 영문자 · 숫자가 아닐 때만(낱말 전체). cli::scrub · relay::scrub_bytes 가 함께 쓴다
+pub fn replace_secret(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    if from.is_empty() || hay.len() < from.len() {
+        return hay.to_vec();
+    }
+    let whole = from.len() < SHORT_SECRET;
+    let word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        let hit = hay.get(i..i + from.len()) == Some(from)
+            && (!whole
+                || (!word(i.checked_sub(1).and_then(|p| hay.get(p)))
+                    && !word(hay.get(i + from.len()))));
+        if hit {
+            out.extend_from_slice(to);
+            i += from.len();
+        } else if let Some(b) = hay.get(i) {
+            out.push(*b);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// 출력에 키가 나타날 수 있는 꼴들 — 그대로 · 주소 꼴(%XX · %xx, 두 가지 안전 글자 묶음) · JSON 이스케이프(\" \\ \/).
@@ -353,7 +390,7 @@ pub fn scrub_list(keys: &[String]) -> Vec<String> {
             v.extend(forms(&s));
         }
     }
-    v.retain(|x| x.len() >= MIN_SECRET);
+    v.retain(|x| x.len() >= MIN_SECRET && !common_word(x));
     v.sort_by_key(|x| std::cmp::Reverse(x.len())); // 긴 것부터(짧은 것이 긴 것 안에 들 때)
     v.dedup();
     v
@@ -363,7 +400,13 @@ pub fn scrub(text: &str, list: &[String]) -> String {
     let mut t = text.to_string();
     for k in list {
         if t.contains(k.as_str()) {
-            t = t.replace(k.as_str(), "(지움)");
+            // 글자 묶음(UTF-8) 그대로 바꾸므로 글이 깨지지 않는다
+            t = String::from_utf8_lossy(&replace_secret(
+                t.as_bytes(),
+                k.as_bytes(),
+                "(지움)".as_bytes(),
+            ))
+            .into_owned();
         }
     }
     t
@@ -458,6 +501,33 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// (브리지 재검수 3 · 5) 흔한 낱말 값(main · default · test …)은 키로 보지 않는다 — 출력의 보통 글이 지워지지 않게
+    #[test]
+    fn common_word_values_are_not_keys() -> Result<(), Box<dyn std::error::Error>> {
+        let h = tempfile::tempdir()?;
+        std::fs::create_dir_all(h.path().join(".vworld"))?;
+        std::fs::write(
+            h.path().join(".vworld/config.toml"),
+            "[[keys]]\nkey = \"main\"\n[[keys]]\nkey = \"Default\"\n[[keys]]\nkey = \"VW5k\"\n",
+        )?;
+        assert_eq!(local_keys("vworld", h.path()), vec!["VW5k".to_string()]);
+        assert!(common_word("MAIN") && common_word("test") && !common_word("VW5k"));
+        Ok(())
+    }
+
+    /// (브리지 재검수 3 · 5) 짧은 키(8자 밑)는 낱말 전체로만 지운다 — 더 긴 낱말 속 같은 글자는 그대로
+    #[test]
+    fn short_keys_scrubbed_only_as_whole_words() {
+        let list = scrub_list(&["VW5k".to_string()]);
+        assert_eq!(
+            scrub("x=VW5k&y=1 VW5kx aVW5k VW5k", &list),
+            "x=(지움)&y=1 VW5kx aVW5k (지움)"
+        );
+        // 8자 이상은 어디에 있든 지운다(앞뒤가 붙어 있어도 새면 안 된다)
+        let long = scrub_list(&["LONGKEY123".to_string()]);
+        assert_eq!(scrub("aLONGKEY123b", &long), "a(지움)b");
     }
 
     #[test]

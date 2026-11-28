@@ -145,6 +145,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// 이름 바꾸기 — Windows 에서는 다른 프로세스(백신 · 색인 · 그 파일을 읽는 중인 업데이터)가 잠깐 파일을 쥐면 실패한다.
 /// 다섯 번(0.05 · 0.1 · 0.2 · 0.4초 간격) 해 보고, 끝내 안 되면 눈에 띄게 로그를 남기고 오류를 돌려준다(성공으로 치지 않는다)
+/// 다시 시도 사이 기다림 — tokio 다중 일꾼 런타임 안(async 작업)이면 block_in_place 로 그 일꾼의 다른 작업을 넘기고 기다린다
+/// (async 에서 thread::sleep 으로 일꾼을 막지 않게, 재검수 3 · 5). 런타임 밖 · spawn_blocking 안 · 단일 일꾼 런타임은 그냥 잔다
+fn pause(d: std::time::Duration) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| std::thread::sleep(d));
+        }
+        _ => std::thread::sleep(d),
+    }
+}
+
 fn rename_retry(from: &Path, to: &Path) -> Result<()> {
     let mut wait = std::time::Duration::from_millis(50);
     let mut last = None;
@@ -153,7 +164,7 @@ fn rename_retry(from: &Path, to: &Path) -> Result<()> {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if n < 5 {
-                    std::thread::sleep(wait);
+                    pause(wait);
                     wait *= 2;
                 }
                 last = Some(e);
@@ -201,6 +212,47 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left.len(), 2, "임시 파일이 남지 않아요: {left:?}");
+        Ok(())
+    }
+
+    /// (브리지 재검수 3 · 5) async 작업에서 부른 이름 바꾸기 다시 시도의 기다림이 tokio 일꾼을 막지 않는다 —
+    /// 일꾼이 하나뿐인 런타임에서도 그사이 다른 작업이 돈다(예전: thread::sleep 이 0.75초 동안 일꾼을 막음)
+    #[test]
+    fn rename_retry_wait_does_not_block_async_workers() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()?;
+        let ticks = rt.block_on(async {
+            let d = tempfile::tempdir()?;
+            let f = d.path().join("token.json");
+            std::fs::create_dir_all(f.join("busy"))?;
+            let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // clone: Arc — 똑딱이 작업과 시험이 같은 셈을 본다
+            let n2 = std::sync::Arc::clone(&n);
+            let tick = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let before = n.load(std::sync::atomic::Ordering::SeqCst);
+            // clone: 경로 — 막는 작업(spawn_blocking)에서도 한 번 더 부른다
+            let f2 = f.clone();
+            let r = tokio::spawn(async move { write_private(&f, b"new").is_err() }).await?;
+            let r2 =
+                tokio::task::spawn_blocking(move || write_private(&f2, b"new").is_err()).await?;
+            anyhow::ensure!(r2, "spawn_blocking 안: 자리에 폴더가 있는데 성공으로 침");
+            let after = n.load(std::sync::atomic::Ordering::SeqCst);
+            tick.abort();
+            anyhow::ensure!(r, "자리에 폴더가 있는데 성공으로 침");
+            Ok::<usize, anyhow::Error>(after - before)
+        })?;
+        assert!(
+            ticks >= 5,
+            "이름 바꾸기를 기다리는 동안 다른 작업이 {ticks}번만 돌았어요"
+        );
         Ok(())
     }
 

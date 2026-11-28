@@ -55,8 +55,10 @@ put_bin() { # $1 원본 파일 $2 이름
 # 돌던 판(옛 Node 판 · 앞 Rust 판)이 계속 돈다. 옛 판 끄기는 7단계(launchd 다시 등록)에서
 T=$(mktemp -d)
 if [[ -n ${PES_BRIDGE_BIN:-} ]]; then
-  cp "$PES_BRIDGE_BIN" "$T/pes-bridge"
-  [[ -n ${PES_BRIDGE_UPDATE_BIN:-} ]] && cp "$PES_BRIDGE_UPDATE_BIN" "$T/pes-bridge-update"
+  cp "$PES_BRIDGE_BIN" "$T/pes-bridge" || { echo "  PES_BRIDGE_BIN($PES_BRIDGE_BIN)을 복사하지 못했어요 — 경로를 확인해 주세요(있던 판은 그대로 둬요)"; rm -rf "$T"; exit 1; }
+  if [[ -n ${PES_BRIDGE_UPDATE_BIN:-} ]]; then
+    cp "$PES_BRIDGE_UPDATE_BIN" "$T/pes-bridge-update" || { echo "  PES_BRIDGE_UPDATE_BIN($PES_BRIDGE_UPDATE_BIN)을 복사하지 못했어요 — 경로를 확인해 주세요(있던 판은 그대로 둬요)"; rm -rf "$T"; exit 1; }
+  fi
 else
   REL="https://github.com/$REPO/releases/latest/download"
   curl -fsSL "$REL/manifest.json" -o "$T/manifest.json" || { echo "  릴리스 목록(manifest.json)을 받지 못했어요 — 네트워크를 확인하거나 PES_BRIDGE_BIN 으로 실행 파일을 주세요."; rm -rf "$T"; exit 1; }
