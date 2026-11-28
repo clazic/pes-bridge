@@ -1,6 +1,6 @@
 //! AI 하나를 띄워 끝날 때까지 본다 — 출력(JSON 줄)마다 지금 하는 일을 PES 에 알리고(beat), 멈추면 끝낸다,
 //! 도구 사용에서 PES 밖 조사 흔적을 센다(감지 — 라운드를 실패로 하지 않고 결과에 표시만 한다, 티켓 21 6절 6).
-use crate::engine::Engine;
+use crate::engine::{Engine, Kind};
 use crate::events::{Ev, outside, parse};
 use crate::log::line;
 use crate::pes::Pes;
@@ -14,8 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 pub struct Limits {
     /// 출력 없이 이만큼 지나면 끝낸다
     pub idle: Duration,
-    /// 한 번 실행이 이만큼 넘으면 끝낸다
+    /// 한 번 실행이 이만큼 넘으면 끝낸다(라운드)
     pub max: Duration,
+    /// 채팅 답 · 다듬기 한 번 실행 한도(Node 브리지와 같다: 60분 · 20분)
+    pub chat_max: Duration,
+    pub polish_max: Duration,
     /// 멈춤 확인 간격
     pub tick: Duration,
     /// 끝낸 뒤 이만큼 지나도 출력 줄이 안 닫히면 읽기를 멈추고 빠져나온다
@@ -34,8 +37,18 @@ impl Limits {
         Self {
             idle: Duration::from_secs(mins("PES_BRIDGE_IDLE_MIN", 10) * 60),
             max: Duration::from_secs(mins("PES_BRIDGE_ROUND_MAX_MIN", 120) * 60),
+            chat_max: Duration::from_secs(mins("PES_BRIDGE_CHAT_MAX_MIN", 60) * 60),
+            polish_max: Duration::from_secs(mins("PES_BRIDGE_POLISH_MAX_MIN", 20) * 60),
             tick: Duration::from_secs(10),
             grace: Duration::from_secs(10),
+        }
+    }
+
+    pub fn max_for(&self, kind: Kind) -> Duration {
+        match kind {
+            Kind::Round => self.max,
+            Kind::Chat => self.chat_max,
+            Kind::Polish => self.polish_max,
         }
     }
 }
@@ -52,6 +65,7 @@ pub struct Outcome {
 struct Beater {
     pes: Arc<Pes>,
     slugs: Value,
+    kind: &'static str,
     sent: Instant,
     phase: &'static str,
     tool: Option<String>,
@@ -63,8 +77,7 @@ impl Beater {
             return;
         }
         self.sent = Instant::now();
-        let b =
-            json!({ "slugs": self.slugs, "kind": "round", "phase": self.phase, "tool": self.tool });
+        let b = json!({ "slugs": self.slugs, "kind": self.kind, "phase": self.phase, "tool": self.tool });
         // clone: Arc — 신호는 따로 도는 작업이 보내고(기다리지 않는다), 브리지는 계속 출력을 읽는다
         let pes = Arc::clone(&self.pes);
         tokio::spawn(async move { pes.beat(&b).await });
@@ -81,6 +94,7 @@ impl Beater {
 
 pub struct Job<'a> {
     pub engine: Engine,
+    pub kind: Kind,
     pub bin: &'a Path,
     pub args: &'a [String],
     pub env: &'a [(String, String)],
@@ -137,6 +151,7 @@ pub async fn run(job: &Job<'_>, pes: Arc<Pes>, slugs: &[String], limits: &Limits
     let mut beat = Beater {
         pes,
         slugs: json!(slugs),
+        kind: job.kind.id(),
         sent: Instant::now(),
         phase: "start",
         tool: None,
@@ -196,8 +211,8 @@ pub async fn run(job: &Job<'_>, pes: Arc<Pes>, slugs: &[String], limits: &Limits
                 } else {
                     let why = if seen.elapsed() > limits.idle {
                         Some(format!("{}초 동안 응답이 없어 멈췄어요", limits.idle.as_secs()))
-                    } else if began.elapsed() > limits.max {
-                        Some(format!("{}분이 넘어 멈췄어요", limits.max.as_secs() / 60))
+                    } else if began.elapsed() > limits.max_for(job.kind) {
+                        Some(format!("{}분이 넘어 멈췄어요", limits.max_for(job.kind).as_secs() / 60))
                     } else { None };
                     if let Some(w) = why {
                         line(&format!("{} {w} — 끝내요", job.label));
@@ -284,6 +299,7 @@ mod tests {
         ];
         let job = Job {
             engine: Engine::Claude,
+            kind: Kind::Round,
             bin: Path::new("/bin/sh"),
             args: &args,
             env: &[],
@@ -295,6 +311,8 @@ mod tests {
         let limits = Limits {
             idle: Duration::from_secs(1),
             max: Duration::from_secs(60),
+            chat_max: Duration::from_secs(60),
+            polish_max: Duration::from_secs(60),
             tick: Duration::from_millis(200),
             grace: Duration::from_secs(2),
         };

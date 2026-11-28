@@ -80,6 +80,24 @@ pes-web 은 이번 티켓에서 고치지 않았다.
 
 PC AI 라운드는 크레딧을 쓰지 않는다. 브리지는 크레딧 · 결제 길을 부르지 않는다(시험이 확인한다). 서버의 `externalStart` · `externalMerge` · `externalSubmit` 에도 `chargeRun` 이 없다(코드를 읽어 확인했다).
 
+## 5. 이미 있는 길을 그대로 쓰는 것(티켓 23, Node 브리지와 같은 꼴)
+
+- `POST /oauth/register` · `GET /oauth/authorize` · `POST /oauth/token`(PKCE S256, 콜백 `http://127.0.0.1:53682/callback`) — `pes-bridge --add`.
+- `GET /mcp/me` — 누구인지(`id` · `email` · `engine`). 같은 사람(`id`)의 계정 폴더가 둘이면 브리지가 하나로 줄인다.
+- `POST /mcp/tool-keys` — 몸통 `{ts, nonce, epk, sig}`, `sig` 는 `"pes-tool-keys\n<ts>\n<nonce>\n<epk>"` 서명. 답 `{spk, iv, ct}`: ECDH P-256 → HKDF-SHA256(salt = nonce, info = `pes-tool-keys v1`) → AES-256-GCM(AAD = `<ts>.<nonce>`), 평문 `{tools: {kosis: {keys: [{id, key, secret?}], extra?}, …}}`. 404 면 예전 서버로 보고 한 시간 동안 묻지 않는다.
+- `POST /mcp/tool-usage` — 몸통 `{ts, nonce, u, sig}`, `u` = `{"kosis": [{id, calls, errors, limited}]}`, `sig` 는 `"pes-tool-usage\n<ts>\n<nonce>\n<u>"` 서명.
+- MCP 도구: 채팅 `pending_work`(chats) · `answer_chat` · `get_chat_file` · `get_project` · `list_items` · `get_item` · `update_item` · `get_skill` · `my_docs_search` · `law_notice_*`, 다듬기 `get_polish` · `submit_polish`.
+- `/mcp/beat` 의 `kind` 는 `round` · `chat` · `polish`.
+
+## 6. 작업 로그에 더할 값(티켓 23)
+
+`POST /mcp/bridge-log` 의 `action` 에 아래를 더한다(서버의 `WorkAction`). 서버가 모르는 값으로 거절하면 브리지는 이 컴퓨터의 로그에만 남긴다.
+
+| 값 | 뜻 |
+| --- | --- |
+| `bridge_chat_end` | 채팅 답 실행이 끝남. `detail`: 엔진 · 물음 수 · 오류 |
+| `bridge_polish_end` | 다듬기 실행이 끝남. `detail`: 엔진 · 조각 수 · 오류 |
+
 ## 남은 것(정할 것)
 
 - 본 범위: 브리지가 실행을 닫을 때 근거 번호마다 AI 에 준 글자 범위를 보낼 수 있다(`POST /mcp/evidence-seen`). 지금은 보내지 않는다.

@@ -112,6 +112,13 @@ pub struct Run {
     /// 받은 문서 파일 이름 → 근거 기록(kordoc 은 이것만 바꾼다)
     files: Mutex<HashMap<String, FileRec>>,
     seq: AtomicU32,
+    /// 키 중계 — 있으면 조사 CLI 는 중계 모드(PES 키), 없으면 이 컴퓨터 CLI 의 키
+    relay: Option<RelayRun>,
+}
+
+/// 이 실행의 로컬 중계(PES 에 등록한 키를 조사 CLI 요청에 끼워 넣는다) — 조사 CLI 에 줄 환경 변수(키 없음)
+pub struct RelayRun {
+    pub env: Vec<(String, String)>,
 }
 
 pub struct Opened {
@@ -372,6 +379,7 @@ async fn run_capped(
     args: &[String],
     cwd: &Path,
     envs: &[(String, String)],
+    remove: &[&str],
     secs: u64,
 ) -> Capped {
     let mut cmd = tokio::process::Command::new(bin);
@@ -383,6 +391,9 @@ async fn run_capped(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     own_group(&mut cmd);
+    for k in remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -446,6 +457,7 @@ async fn ego_profile(docs: &Path) -> Option<String> {
             &bin,
             &["nodejs".to_string(), "-e".to_string(), script.to_string()],
             docs,
+            &[],
             &[],
             30,
         )
@@ -514,7 +526,12 @@ impl Local {
     }
 
     /// 실행 하나를 연다 — 토큰 · 주소(토큰 없음) · 받은 원문 폴더
-    pub fn open(&self, slugs: Vec<String>, engine: &'static str) -> anyhow::Result<Opened> {
+    pub fn open(
+        &self,
+        slugs: Vec<String>,
+        engine: &'static str,
+        relay: Option<RelayRun>,
+    ) -> anyhow::Result<Opened> {
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let id = hex::encode(rand::random::<[u8; 4]>());
         let docs = self.docs_root.join(&id);
@@ -528,6 +545,7 @@ impl Local {
             cache: Mutex::new(Cache::default()),
             files: Mutex::new(HashMap::new()),
             seq: AtomicU32::new(1),
+            relay,
         };
         // clone: 이 값들은 표(실행)와 부른 쪽(AI 설정 · 닫기) 두 곳이 쓴다
         let opened = Opened {
@@ -716,15 +734,30 @@ impl Local {
         cli::check_args(tool, &args)?;
         let bin = cli::bin_of(tool).ok_or("없는 조사 도구예요.")?;
         let path = which(bin).ok_or_else(|| format!("이 컴퓨터에 {bin} 이 없어요."))?;
-        if let Some(why) = cli::missing_key(tool, &self.home) {
+        // 키 중계가 열린 실행이면 CLI 는 중계 모드(RELAY.md) — 이 컴퓨터의 키는 넘기지 않고, PES 에 등록한 키를 중계가 끼워 넣는다
+        let relay = ctx
+            .run
+            .relay
+            .as_ref()
+            .filter(|_| crate::relay::relay_tool(tool).is_some());
+        if relay.is_none()
+            && let Some(why) = cli::missing_key(tool, &self.home)
+        {
             return Err(why);
         }
         let hide = cli::scrub_list(&cli::local_keys(tool, &self.home));
-        let envs: Vec<(String, String)> = law_oc(&self.home)
-            .map(|v| vec![("LAW_OC".to_string(), v)])
-            .unwrap_or_default();
+        let (envs, remove): (Vec<(String, String)>, &[&str]) = match relay {
+            // clone: 중계 환경 변수는 실행이 들고 있고, 조회마다 CLI 에 한 벌씩 준다(키는 들어 있지 않다)
+            Some(r) => (r.env.clone(), &cli::LOCAL_KEY_ENV),
+            None => (
+                law_oc(&self.home)
+                    .map(|v| vec![("LAW_OC".to_string(), v)])
+                    .unwrap_or_default(),
+                &[],
+            ),
+        };
         let at = now_iso();
-        let mut c = run_capped(&path, &args, &ctx.run.docs, &envs, CLI_SECS).await;
+        let mut c = run_capped(&path, &args, &ctx.run.docs, &envs, remove, CLI_SECS).await;
         let fail = c.failure(bin);
         // 출력에 이 컴퓨터의 키가 섞여 오면 지운다(근거 기록 · AI 답 모두)
         let out = cli::scrub(&String::from_utf8_lossy(&c.stdout), &hide);
@@ -1023,7 +1056,7 @@ impl Local {
             args.push("--ocr".to_string());
         }
         let at = now_iso();
-        let mut c = run_capped(&bin, &args, &ctx.run.docs, &[], CLI_SECS).await;
+        let mut c = run_capped(&bin, &args, &ctx.run.docs, &[], &[], CLI_SECS).await;
         let md = match std::fs::metadata(&dst) {
             Ok(m) if m.len() > RAW_MAX as u64 => {
                 Err(format!("변환한 글이 너무 커요(한도 {}MB)", RAW_MAX >> 20))
@@ -1114,6 +1147,7 @@ impl Local {
             &bin,
             &["nodejs".to_string(), "-e".to_string(), script],
             &ctx.run.docs,
+            &[],
             &[],
             120,
         )
@@ -1227,7 +1261,7 @@ impl Local {
     }
 }
 
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub fn error_chain(e: &dyn std::error::Error) -> String {
     let mut s = e.to_string();
     let mut src = e.source();
     while let Some(x) = src {
@@ -1410,6 +1444,7 @@ mod tests {
             Path::new("/bin/sh"),
             &["-c".to_string(), script],
             d.path(),
+            &[],
             &[],
             1,
         )

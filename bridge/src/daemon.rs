@@ -1,0 +1,374 @@
+//! 상시 실행(티켓 23) — 한 컴퓨터에 붙은 PES 계정 여러 개를 함께 돌린다(Node 브리지 sync · Account 를 옮겼다).
+//! - 켤 때 · 30초마다 계정 폴더를 보고 새 계정은 붙이고, 지운 계정은 뗀다(그 계정의 알림 · 일을 모두 멈춘다).
+//! - PES 는 한 사람의 외부 AI 연결을 하나만 둔다(새로 「허용」하면 그 사람의 예전 토큰이 끊긴다). 같은 사람(PES 사용자 번호)의
+//!   폴더가 둘이면 살아 있는 토큰 쪽을 쓰고, 끊긴 쪽 폴더는 지운다. 같은 사람은 한 번만 붙는다.
+//! - 계정마다 갈래 셋(라운드 · 채팅 · 다듬기)이 따로 돈다. 갈래 안에서는 한 번에 하나.
+use crate::account::{self, Account};
+use crate::engine::{Engine, Kind};
+use crate::live::{self, Work};
+use crate::local::Local;
+use crate::log::line;
+use crate::paths::Paths;
+use crate::pes::{self, Pes};
+use crate::relay::Relay;
+use crate::round::{self, Bridge};
+use crate::runner::Limits;
+use crate::vault::Vault;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
+
+/// 계정들이 함께 쓰는 것
+pub struct Shared {
+    pub base: String,
+    pub paths: Arc<Paths>,
+    pub relay: Arc<Relay>,
+    pub http: reqwest::Client,
+    pub machine: String,
+    /// 지금 도는 일 수(라운드 · 채팅 · 다듬기, 모든 계정) — 업데이터(티켓 24)가 「쉬는 중」을 볼 자리
+    pub busy: Arc<AtomicUsize>,
+}
+
+/// 도는 동안 busy 를 하나 올려 두는 표
+struct Busy(Arc<AtomicUsize>);
+
+impl Busy {
+    fn new(c: &Arc<AtomicUsize>) -> Self {
+        c.fetch_add(1, Ordering::SeqCst);
+        // clone: Arc — 표가 사라질 때 같은 셈을 내린다
+        Self(Arc::clone(c))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 이 컴퓨터 정보(POST /mcp/computer) — Node 브리지 deviceInfo 와 같은 이름의 칸
+pub fn device_info(machine: &str, account: &str) -> Value {
+    let engines: Vec<&str> = [Engine::Claude, Engine::Codex, Engine::OpenCode]
+        .iter()
+        .filter(|e| e.bin().is_some())
+        .map(|e| e.id())
+        .collect();
+    json!({ "machine": machine, "hostname": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_default(),
+        "os_user": std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default(),
+        "macs": [], "primary_mac": "", "platform": std::env::consts::OS, "os_version": "", "arch": std::env::consts::ARCH,
+        "bridge_ver": pes::VERSION, "node_ver": "", "engines": engines, "account": account })
+}
+
+/// 이 컴퓨터로 PES 를 써도 될 때까지(안 되면 10분마다 다시 묻는다). once 면 한 번만 묻고 결과를 돌려준다
+pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool) -> bool {
+    let mut said = String::new();
+    loop {
+        match pes.computer(info).await {
+            Ok((true, _, _)) => {
+                if !said.is_empty() {
+                    line(&format!(
+                        "[{}] 이 컴퓨터가 허용됐어요 — 붙어요",
+                        pes.account.id
+                    ));
+                }
+                return true;
+            }
+            Ok((false, why, _)) => {
+                if said != why {
+                    line(&format!(
+                        "[{}] 이 컴퓨터는 지금 PES 를 쓸 수 없어요 — {why} (10분마다 다시 확인해요)",
+                        pes.account.id
+                    ));
+                }
+                said = why;
+            }
+            Err(e) => {
+                line(&format!(
+                    "[{}] 컴퓨터 확인 오류 — {e:#} (10분 뒤 다시)",
+                    pes.account.id
+                ));
+                said = "오류".to_string();
+            }
+        }
+        if once {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+}
+
+/// 계정 하나의 일꾼을 만든다
+pub async fn bridge_for(
+    base: &str,
+    paths: &Arc<Paths>,
+    relay: &Arc<Relay>,
+    acc: Account,
+) -> Result<Arc<Bridge>> {
+    let pes = Arc::new(Pes::new(base.to_string(), acc)?);
+    // clone: Arc — pes_local 서버와 라운드가 같은 PES 연결을 함께 쓴다
+    // clone: 경로 — pes_local 서버는 따로 도는 작업이라 자기 몫의 홈 경로를 갖는다
+    let local = Local::start(
+        Arc::clone(&pes),
+        paths.docs.join(&pes.account.id),
+        paths.home.clone(),
+    )
+    .await
+    .context("pes_local 서버를 열지 못했어요")?;
+    Ok(Arc::new(Bridge {
+        pes,
+        local,
+        // clone: Arc — 계정들이 같은 경로 · 중계를 함께 쓴다
+        paths: Arc::clone(paths),
+        limits: Limits::from_env(),
+        vault: Vault::default(),
+        relay: Arc::clone(relay),
+    }))
+}
+
+async fn round_lane(
+    b: Arc<Bridge>,
+    mut rx: mpsc::Receiver<String>,
+    chat: mpsc::Sender<String>,
+    busy: Arc<AtomicUsize>,
+) {
+    // 라운드는 한 번에 하나 — 알림이 몰리면 2초 모아 한 번 확인한다. 실패해도 다음 알림을 받는다
+    while let Some(why) = rx.recv().await {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while rx.try_recv().is_ok() {}
+        {
+            let _b = Busy::new(&busy);
+            if let Err(e) = round::handle(&b, &why).await {
+                line(&format!(
+                    "[{}] 라운드 일 확인 오류 — {e:#}",
+                    b.pes.account.id
+                ));
+            }
+        }
+        // 라운드 중에 놓친 채팅이 있으면
+        let _ = chat.try_send("라운드 일 끝".to_string());
+    }
+}
+
+/// 채팅: 바로 답한다. 답하지 못하고 남은 물음(서버 오류 등)은 30초 · 1분 · 2분 뒤 다시(새 알림이 없어도 놓치지 않게)
+async fn chat_lane(
+    b: Arc<Bridge>,
+    mut rx: mpsc::Receiver<String>,
+    me: mpsc::Sender<String>,
+    busy: Arc<AtomicUsize>,
+) {
+    let mut tries: u32 = 0;
+    while let Some(why) = rx.recv().await {
+        while rx.try_recv().is_ok() {}
+        let left = {
+            let _b = Busy::new(&busy);
+            match crate::task::handle(&b, Kind::Chat, &why).await {
+                Ok(n) => n,
+                Err(e) => {
+                    line(&format!("[{}] 채팅 오류 — {e:#}", b.pes.account.id));
+                    0
+                }
+            }
+        };
+        if left == 0 {
+            tries = 0;
+            continue;
+        }
+        if tries >= 3 {
+            line(&format!(
+                "[{}] 채팅 물음 {left}개가 남았어요 — 다음 알림 때 다시 해요",
+                b.pes.account.id
+            ));
+            tries = 0;
+            continue;
+        }
+        let wait = 30u64 << tries;
+        tries += 1;
+        line(&format!(
+            "[{}] 채팅 물음 {left}개가 남아 {wait}초 뒤 다시 답해요",
+            b.pes.account.id
+        ));
+        // clone: 보내는 쪽 — 기다렸다가 이 갈래에 다시 넣는 작업이 갖는다
+        let tx = me.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let _ = tx.send("남은 채팅 다시".to_string()).await;
+        });
+    }
+}
+
+async fn polish_lane(b: Arc<Bridge>, mut rx: mpsc::Receiver<String>, busy: Arc<AtomicUsize>) {
+    while let Some(why) = rx.recv().await {
+        while rx.try_recv().is_ok() {}
+        let _b = Busy::new(&busy);
+        if let Err(e) = crate::task::handle(&b, Kind::Polish, &why).await {
+            line(&format!("[{}] 다듬기 오류 — {e:#}", b.pes.account.id));
+        }
+    }
+}
+
+/// 계정 하나 — 컴퓨터 확인 → 알림 연결 → 갈래 셋. 이 작업을 멈추면(계정 떼기) 안의 작업도 모두 멈춘다(JoinSet)
+async fn account_main(sh: Arc<Shared>, acc: Account) {
+    let id = acc.id.to_string();
+    if let Err(e) = account_inner(sh, acc).await {
+        line(&format!("[{id}] 계정을 돌리지 못했어요 — {e:#}"));
+    }
+}
+
+async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
+    let b = bridge_for(&sh.base, &sh.paths, &sh.relay, acc).await?;
+    let info = device_info(&sh.machine, &b.pes.account.id);
+    wait_allowed(&b.pes, &info, false).await;
+    let mut set = JoinSet::new();
+    let (tx, mut rx) = mpsc::channel::<Work>(64);
+    let (rtx, rrx) = mpsc::channel::<String>(64);
+    let (ctx, crx) = mpsc::channel::<String>(64);
+    let (ptx, prx) = mpsc::channel::<String>(64);
+    // clone: Arc · 보내는 쪽 — 갈래마다 같은 일꾼 · 셈을 함께 쓴다
+    set.spawn(round_lane(
+        Arc::clone(&b),
+        rrx,
+        ctx.clone(),
+        Arc::clone(&sh.busy),
+    ));
+    set.spawn(chat_lane(
+        Arc::clone(&b),
+        crx,
+        ctx.clone(),
+        Arc::clone(&sh.busy),
+    ));
+    set.spawn(polish_lane(Arc::clone(&b), prx, Arc::clone(&sh.busy)));
+    let pes = Arc::clone(&b.pes);
+    // clone: 기기 ID 글 — 알림 작업이 자기 몫으로 갖는다
+    let machine = sh.machine.clone();
+    set.spawn(async move { live::run(&pes, &machine, tx).await });
+    while let Some(w) = rx.recv().await {
+        // 갈래가 밀려 가득 찼으면(64) 이번 알림은 버린다 — 이미 확인이 줄에 있다
+        let _ = match w {
+            Work::Round(s) => rtx.try_send(s),
+            Work::Chat(s) => ctx.try_send(s),
+            Work::Polish(s) => ptx.try_send(s),
+        };
+    }
+    Ok(())
+}
+
+struct Live {
+    uid: Value,
+    handle: JoinHandle<()>,
+}
+
+/// 계정 폴더를 보고 붙이고 · 떼고 · 같은 사람을 하나로
+async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut HashSet<String>) {
+    let ids = account::ids(&sh.paths);
+    live.retain(|id, l| {
+        if ids.contains(id) {
+            return true;
+        }
+        l.handle.abort();
+        line(&format!("[{id}] 계정을 뺐어요"));
+        false
+    });
+    for id in &ids {
+        if live.contains_key(id) {
+            continue;
+        }
+        let acc = account::open(&sh.paths, id);
+        let me = match acc.key(&sh.http, &sh.base).await {
+            Ok(k) => account::who(&sh.http, &sh.base, &k).await,
+            Err(_) => None,
+        };
+        let Some(me) = me else {
+            // 토큰이 끊겼다 — 같은 사람이 다른 폴더로 다시 붙었으면 이 폴더는 지운다(아니면 다시 붙이라고 한 번 알린다)
+            let old = account::saved_me(&acc.dir);
+            let twin = old.as_ref().is_some_and(|(uid, _)| {
+                ids.iter().any(|x| {
+                    x != id
+                        && account::saved_me(&sh.paths.accounts.join(x))
+                            .is_some_and(|(u, _)| &u == uid)
+                })
+            });
+            let who = old.as_ref().map_or(id.as_str(), |(_, e)| e.as_str());
+            if twin {
+                match std::fs::remove_dir_all(&acc.dir) {
+                    Ok(()) => line(&format!(
+                        "[{who}] 끊긴 예전 연결({id})을 지웠어요 — 같은 계정의 새 연결을 써요"
+                    )),
+                    Err(e) => line(&format!(
+                        "[{who}] 끊긴 예전 연결({id})을 지우지 못했어요: {e}"
+                    )),
+                }
+            } else if warned.insert(id.to_string()) {
+                line(&format!(
+                    "[{who}] 연결이 끊겼어요 — 다시 붙이려면: pes-bridge --add (그 계정으로 「허용」)"
+                ));
+            }
+            continue;
+        };
+        warned.remove(id);
+        if let Err(e) = account::save_me(&acc.dir, &me) {
+            line(&format!(
+                "[{id}] 누구인지(me.json)를 저장하지 못했어요: {e:#}"
+            ));
+        }
+        let uid = me.get("id").map_or(Value::Null, |v| v.to_owned());
+        let email = me.get("email").and_then(Value::as_str).unwrap_or(id);
+        let dup = live
+            .iter()
+            .find(|(_, l)| l.uid == uid)
+            .map(|(d, _)| d.to_string());
+        if let Some(dup) = dup {
+            // 같은 사람이 이미 붙어 있다 — 그쪽 토큰이 살아 있으면 이 폴더를 건너뛰고(30초 뒤 다시 본다), 끊겼으면 이 폴더로 바꾼다
+            let dacc = account::open(&sh.paths, &dup);
+            let alive = match dacc.key(&sh.http, &sh.base).await {
+                Ok(k) => account::who(&sh.http, &sh.base, &k)
+                    .await
+                    .is_some_and(|m| m.get("id") == Some(&uid)),
+                Err(_) => false,
+            };
+            if alive {
+                continue;
+            }
+            if let Some(l) = live.remove(&dup) {
+                l.handle.abort();
+            }
+            if let Err(e) = std::fs::remove_dir_all(&dacc.dir) {
+                line(&format!(
+                    "[{email}] 끊긴 연결({dup}) 폴더를 지우지 못했어요: {e}"
+                ));
+            }
+            line(&format!(
+                "[{email}] 끊긴 연결({dup})을 새 연결({id})로 바꿨어요"
+            ));
+        }
+        line(&format!("[{id}] 계정 {email} 을(를) 붙여요"));
+        // clone: Arc — 계정 작업이 함께 쓰는 것을 갖는다
+        let handle = tokio::spawn(account_main(Arc::clone(sh), acc));
+        live.insert(id.to_string(), Live { uid, handle });
+    }
+}
+
+/// 상시 실행 — 계정이 하나도 없으면 처음처럼 브라우저 「허용」으로 첫 계정을 붙인다
+pub async fn run(sh: Arc<Shared>) -> Result<()> {
+    if let Err(e) = account::migrate(&sh.paths) {
+        line(&format!("예전 연결 토큰을 옮기지 못했어요 — {e:#}"));
+    }
+    if account::ids(&sh.paths).is_empty() {
+        let dir = sh.paths.accounts.join("a1");
+        if let Err(e) = crate::oauth::login(&sh.http, &sh.base, &dir, true).await {
+            line(&format!(
+                "로그인 연결 실패 — {e:#} (pes-bridge --add 로 붙이면 30초 안에 붙어요)"
+            ));
+        }
+    }
+    let mut live: HashMap<String, Live> = HashMap::new();
+    let mut warned: HashSet<String> = HashSet::new();
+    loop {
+        sync(&sh, &mut live, &mut warned).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}

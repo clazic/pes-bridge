@@ -1,6 +1,9 @@
 //! 라운드 한 바퀴 시험 — 실제 브리지 실행 파일을 띄워 가짜 PES(로컬 HTTP · 웹소켓)에 붙이고, 가짜 AI(tests/fake/fake-ai.mjs)로 돌린다.
 //! 확인: 일 받기(알림 → pending_work) · 막는 인자 · pes_local 도구 호출 · 원본 올리기 · 올리기 실패 시 실패 처리 · 옛 판 거부 · 감지 표시 · 작업 로그.
+//! 티켓 23: 여러 계정(붙이기 · 목록 · 떼기 · 같은 사람 하나로) · 키 중계(가짜 기관 서버) · 채팅 답 · 다듬기.
 //! 실제 AI 는 부르지 않는다. 가짜 AI 는 Node 로 돈다(Codex · OpenCode 를 쓰는 PC 에는 Node 가 있다 — 명세).
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -10,9 +13,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use hkdf::Hkdf;
+use p256::PublicKey;
+use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
+use sha2::Sha256;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,6 +31,25 @@ const KEY: &str = "pes_testkey0123456789abcdefgh";
 const SLUG: &str = "t22-proj";
 /// 이 컴퓨터 kosis 설정에 넣어 둔 가짜 키 — 가짜 kosis 가 일부러 출력에 섞는다(브리지가 지워야 한다)
 const FAKE_KOSIS_KEY: &str = "fakekosiskey0123456789";
+/// 다른 사람(8 · 10)의 개인 키, 끊긴 키, OAuth 로 받는 접속 토큰(사람 7 · 9)
+const KEY2: &str = "pes_testkeytwo0123456789abcdef";
+const KEY3: &str = "pes_testkeythree0123456789abcd";
+const KEY_DEAD: &str = "pes_testkeydead0123456789abcde";
+const OAUTH_7: &str = "oauth-access-seven-0123456789";
+const OAUTH_9: &str = "oauth-access-nine-0123456789";
+/// PES 에 등록된 KOSIS 키(키 중계 시험) — 조사 CLI 에는 가지 않고 가짜 기관 서버에만 닿아야 한다
+const RELAY_KOSIS_KEY: &str = "RELAYKOSIS-0123456789abcdef";
+
+/// 토큰 → (사람 번호, 이메일)
+fn user(token: &str) -> Option<(i64, &'static str)> {
+    match token {
+        KEY | OAUTH_7 => Some((7, "t22@example.com")),
+        KEY2 => Some((8, "two@example.com")),
+        KEY3 => Some((10, "ten@example.com")),
+        OAUTH_9 => Some((9, "nine@example.com")),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct Fake {
@@ -35,6 +63,19 @@ struct Fake {
     beats: Vec<Value>,
     logs: Vec<Value>,
     bad_sig: u32,
+    /// 토큰마다 묶은 기기 키(계정마다 device.json 이 따로다)
+    device_by_token: HashMap<String, String>,
+    /// 라운드 일을 줄지(채팅 · 계정 시험은 끈다)
+    no_round: bool,
+    chat_on: bool,
+    polish_on: bool,
+    tool_keys: bool,
+    answers: Vec<Value>,
+    polished: Vec<Value>,
+    usage: Vec<Value>,
+    /// 알림에 붙은 계정(x-pes-account) · 끊긴 계정
+    live_open: Vec<String>,
+    live_closed: Vec<String>,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -43,8 +84,16 @@ fn lock(s: &St) -> MutexGuard<'_, Fake> {
     s.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn token(h: &HeaderMap) -> String {
+    h.get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn authed(h: &HeaderMap) -> bool {
-    h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {KEY}"))
+    user(&token(h)).is_some()
 }
 
 fn jr(status: StatusCode, v: Value) -> Response {
@@ -84,7 +133,7 @@ fn verify(pubb64: &str, msg: &str, sig: &str) -> bool {
 }
 
 /// 기기 키로 서명한 몸통 {ts, nonce, r, sig} 을 확인하고 r 을 돌려준다
-fn signed(st: &St, purpose: &str, body: &Value) -> Option<Value> {
+fn signed(st: &St, h: &HeaderMap, purpose: &str, body: &Value) -> Option<Value> {
     let r = body.get("r")?.as_str()?;
     let msg = format!(
         "{purpose}\n{}\n{}\n{r}",
@@ -92,7 +141,8 @@ fn signed(st: &St, purpose: &str, body: &Value) -> Option<Value> {
         body.get("nonce")?.as_str()?
     );
     let mut f = lock(st);
-    if !verify(f.device_pub.as_deref()?, &msg, body.get("sig")?.as_str()?) {
+    let pubk = f.device_by_token.get(&token(h))?.to_string();
+    if !verify(&pubk, &msg, body.get("sig")?.as_str()?) {
         f.bad_sig += 1;
         return None;
     }
@@ -130,14 +180,38 @@ async fn mcp(State(st): State<St>, h: HeaderMap, body: Bytes) -> Response {
     f.paths.push(format!("mcp:{name}"));
     match name {
         "pending_work" => {
-            let new = if f.submits.is_empty() {
+            let chats = if f.chat_on && f.answers.is_empty() {
+                json!([{ "slug": SLUG, "id": 1, "text": "지금 어디까지 했나요?", "engine": f.engine }])
+            } else {
+                json!([])
+            };
+            let polish = if f.polish_on && f.polished.is_empty() {
+                json!([{ "slug": SLUG, "engine": f.engine, "left": 1 }])
+            } else {
+                json!([])
+            };
+            let new = if f.submits.is_empty() && !f.no_round {
                 json!([{ "slug": SLUG, "topic": "시험 주제", "engine": f.engine, "stage": "research", "stage_name": "조사", "kind": "stage_start", "next": "start_round" }])
             } else {
                 json!([])
             };
             ok(
-                json!({ "chats": [], "polish": [], "start": [], "review": [], "open": [], "new": new }),
+                json!({ "chats": chats, "polish": polish, "start": [], "review": [], "open": [], "new": new }),
             )
+        }
+        "answer_chat" => {
+            f.answers.push(args);
+            ok(json!({ "ok": true }))
+        }
+        "get_project" => {
+            ok(json!({ "slug": SLUG, "stage": "research", "progress": "조사 1라운드" }))
+        }
+        "get_polish" => ok(
+            json!({ "slug": SLUG, "rules": "규칙", "skill": "스킬", "pieces": [{ "id": "p1", "text": "다듬을 글이다[^ev_abcdefgh234567qr]." }] }),
+        ),
+        "submit_polish" => {
+            f.polished.push(args);
+            ok(json!({ "ok": true }))
         }
         "start_round" => ok(
             json!({ "round": 1, "stage": "research", "instructions": "시험 지시", "context": "", "items": [] }),
@@ -157,9 +231,55 @@ async fn mcp(State(st): State<St>, h: HeaderMap, body: Bytes) -> Response {
     }
 }
 
+/// PES 쪽 키 내주기(POST /mcp/tool-keys)를 흉내 낸다 — 기기 키 서명 확인 → 일회용 키로 AES-256-GCM
+fn seal_tool_keys(epk: &str, nonce: &str, ts: i64) -> Option<Value> {
+    let peer = PublicKey::from_sec1_bytes(&STANDARD.decode(epk).ok()?).ok()?;
+    let srv = EphemeralSecret::random(&mut rand::rngs::OsRng);
+    let shared = srv.diffie_hellman(&peer);
+    let hk = Hkdf::<Sha256>::new(Some(nonce.as_bytes()), shared.raw_secret_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(b"pes-tool-keys v1", &mut okm).ok()?;
+    let aes = Aes256Gcm::new_from_slice(&okm).ok()?;
+    let iv: [u8; 12] = rand::random();
+    let plain = json!({ "tools": { "kosis": { "keys": [{ "id": 11, "key": RELAY_KOSIS_KEY }] }, "sgis": { "keys": [] } } }).to_string();
+    let aad = format!("{ts}.{nonce}");
+    let ct = aes
+        .encrypt(
+            &Nonce::from(iv),
+            Payload {
+                msg: plain.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .ok()?;
+    Some(
+        json!({ "spk": STANDARD.encode(srv.public_key().to_encoded_point(false).as_bytes()), "iv": STANDARD.encode(iv), "ct": STANDARD.encode(ct) }),
+    )
+}
+
 async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: Bytes) -> Response {
     let path = uri.path();
     lock(&st).paths.push(path.to_string());
+    // PES 로그인 연결(OAuth) — 토큰 없이 부르는 길
+    if path == "/oauth/register" {
+        return jr(StatusCode::OK, json!({ "client_id": "cid-test" }));
+    }
+    if path == "/oauth/token" {
+        let form: HashMap<String, String> =
+            url::form_urlencoded::parse(&body).into_owned().collect();
+        let ok_form = form.get("grant_type").map(String::as_str) == Some("authorization_code")
+            && form.get("client_id").map(String::as_str) == Some("cid-test")
+            && form.get("code_verifier").is_some_and(|v| v.len() >= 43);
+        let access = match form.get("code").map(String::as_str) {
+            Some("c7") if ok_form => OAUTH_7,
+            Some("c9") if ok_form => OAUTH_9,
+            _ => return jr(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" })),
+        };
+        return jr(
+            StatusCode::OK,
+            json!({ "access_token": access, "refresh_token": "r-test", "expires_in": 604800 }),
+        );
+    }
     if path == "/page.html" {
         // 길이가 한 쪽(PAGE)보다 길어 read_more 로 이어 읽어야 하는 원문
         let body = format!(
@@ -186,10 +306,68 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
     }
     let b: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     match path {
-        "/mcp/me" => jr(
-            StatusCode::OK,
-            json!({ "id": 7, "email": "t22@example.com", "engine": lock(&st).engine }),
-        ),
+        "/mcp/me" => {
+            let (id, email) = user(&token(&h)).unwrap_or((0, ""));
+            jr(
+                StatusCode::OK,
+                json!({ "id": id, "email": email, "engine": lock(&st).engine }),
+            )
+        }
+        "/mcp/tool-keys" => {
+            if !lock(&st).tool_keys {
+                return jr(StatusCode::NOT_FOUND, json!({ "error": "없는 주소" }));
+            }
+            let (Some(ts), Some(nonce), Some(epk), Some(sig)) = (
+                b.get("ts").and_then(Value::as_i64),
+                b.get("nonce").and_then(Value::as_str),
+                b.get("epk").and_then(Value::as_str),
+                b.get("sig").and_then(Value::as_str),
+            ) else {
+                return jr(StatusCode::BAD_REQUEST, json!({ "error": "몸통" }));
+            };
+            let pubk = lock(&st)
+                .device_by_token
+                .get(&token(&h))
+                .cloned()
+                .unwrap_or_default();
+            if !verify(&pubk, &format!("pes-tool-keys\n{ts}\n{nonce}\n{epk}"), sig) {
+                lock(&st).bad_sig += 1;
+                return jr(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "서명이 맞지 않아요" }),
+                );
+            }
+            match seal_tool_keys(epk, nonce, ts) {
+                Some(v) => jr(StatusCode::OK, v),
+                None => jr(StatusCode::BAD_REQUEST, json!({ "error": "epk" })),
+            }
+        }
+        "/mcp/tool-usage" => {
+            let (Some(ts), Some(nonce), Some(u), Some(sig)) = (
+                b.get("ts").and_then(Value::as_i64),
+                b.get("nonce").and_then(Value::as_str),
+                b.get("u").and_then(Value::as_str),
+                b.get("sig").and_then(Value::as_str),
+            ) else {
+                return jr(StatusCode::BAD_REQUEST, json!({ "error": "몸통" }));
+            };
+            let pubk = lock(&st)
+                .device_by_token
+                .get(&token(&h))
+                .cloned()
+                .unwrap_or_default();
+            if !verify(&pubk, &format!("pes-tool-usage\n{ts}\n{nonce}\n{u}"), sig) {
+                lock(&st).bad_sig += 1;
+                return jr(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "서명이 맞지 않아요" }),
+                );
+            }
+            lock(&st)
+                .usage
+                .push(serde_json::from_str(u).unwrap_or(Value::Null));
+            jr(StatusCode::OK, json!({ "ok": true }))
+        }
         "/mcp/computer" => jr(
             StatusCode::OK,
             json!({ "allowed": true, "machine": b.get("machine") }),
@@ -212,7 +390,10 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
                     json!({ "error": "서명이 맞지 않아요" }),
                 );
             }
-            lock(&st).device_pub = Some(p.to_string());
+            let mut f = lock(&st);
+            f.device_pub = Some(p.to_string());
+            f.device_by_token.insert(token(&h), p.to_string());
+            drop(f);
             jr(StatusCode::OK, json!({ "ok": true }))
         }
         "/mcp/evidence" => {
@@ -222,7 +403,7 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
                     json!({ "error": "근거 저장소 오류(시험)" }),
                 );
             }
-            let Some(rec) = signed(&st, "pes-evidence", &b) else {
+            let Some(rec) = signed(&st, &h, "pes-evidence", &b) else {
                 return jr(
                     StatusCode::BAD_REQUEST,
                     json!({ "error": "서명이 맞지 않아요" }),
@@ -240,7 +421,7 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
             jr(StatusCode::OK, json!({ "evidence_id": id }))
         }
         "/mcp/bridge-log" => {
-            let Some(mut r) = signed(&st, "pes-bridge-log", &b) else {
+            let Some(mut r) = signed(&st, &h, "pes-bridge-log", &b) else {
                 return jr(
                     StatusCode::BAD_REQUEST,
                     json!({ "error": "서명이 맞지 않아요" }),
@@ -259,15 +440,32 @@ async fn live(State(st): State<St>, h: HeaderMap, ws: WebSocketUpgrade) -> Respo
     if !authed(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    lock(&st).paths.push("/mcp/live".to_string());
-    ws.on_upgrade(|mut s: WebSocket| async move {
-        let _ = s
-            .send(Message::Text(
-                json!({ "kind": "work", "stage": format!("{SLUG} research") })
-                    .to_string()
-                    .into(),
-            ))
-            .await;
+    let acc = h
+        .get("x-pes-account")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let (chat, polish) = {
+        let mut f = lock(&st);
+        f.paths.push("/mcp/live".to_string());
+        f.live_open.push(acc.to_string());
+        (f.chat_on, f.polish_on)
+    };
+    ws.on_upgrade(move |mut s: WebSocket| async move {
+        let mut stages = vec![format!("{SLUG} research"), format!("{SLUG} rag")];
+        if chat {
+            stages.push(format!("{SLUG} chat"));
+        }
+        if polish {
+            stages.push(format!("{SLUG} polish"));
+        }
+        for stage in stages {
+            let _ = s
+                .send(Message::Text(
+                    json!({ "kind": "work", "stage": stage }).to_string().into(),
+                ))
+                .await;
+        }
         while let Some(Ok(m)) = s.recv().await {
             if let Message::Text(t) = m
                 && t.as_str() == "ping"
@@ -275,6 +473,7 @@ async fn live(State(st): State<St>, h: HeaderMap, ws: WebSocketUpgrade) -> Respo
                 let _ = s.send(Message::Text("pong".into())).await;
             }
         }
+        lock(&st).live_closed.push(acc);
     })
 }
 
@@ -286,11 +485,16 @@ struct Env {
 }
 
 async fn fake_pes(engine: &str, evidence_fail: bool) -> R<Env> {
-    let st: St = Arc::new(Mutex::new(Fake {
+    fake_pes_with(engine, |f| f.evidence_fail = evidence_fail).await
+}
+
+async fn fake_pes_with(engine: &str, set: impl FnOnce(&mut Fake)) -> R<Env> {
+    let mut fake = Fake {
         engine: engine.to_string(),
-        evidence_fail,
         ..Fake::default()
-    }));
+    };
+    set(&mut fake);
+    let st: St = Arc::new(Mutex::new(fake));
     let app = Router::new()
         .route("/mcp", post(mcp))
         .route("/mcp/live", get(live))
@@ -338,6 +542,17 @@ fn spawn_bridge(
     old: bool,
     no_pes_profile: bool,
 ) -> R<tokio::process::Child> {
+    spawn_bridge_with(e, engine, old, no_pes_profile, &[], &[])
+}
+
+fn spawn_bridge_with(
+    e: &Env,
+    engine: &str,
+    old: bool,
+    no_pes_profile: bool,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> R<tokio::process::Child> {
     let fake = fake_dir();
     let ai = fake.join("fake-ai.mjs");
     let bin = fake.join("bin");
@@ -356,7 +571,12 @@ fn spawn_bridge(
         "opencode" => "OPENCODE_BIN",
         _ => "CLAUDE_BIN",
     };
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"));
+    cmd.args(args);
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let child = cmd
         .env("HOME", e.home.path())
         .env_remove("PES_BRIDGE_CONF")
         .env_remove("XDG_CONFIG_HOME")
@@ -703,6 +923,7 @@ async fn full_round(engine: &str) -> R<()> {
         "/mcp/device",
         "/mcp/evidence",
         "/mcp/bridge-log",
+        "/mcp/tool-keys",
         "/page.html",
         "/att.pdf",
     ];
@@ -836,5 +1057,427 @@ async fn old_ai_is_refused() -> R<()> {
             .ok_or("refused")?;
         assert_eq!(r.get("result"), Some(&json!("denied")));
     }
+    Ok(())
+}
+
+// ───────── 티켓 23 ─────────
+
+fn accounts(e: &Env) -> PathBuf {
+    e.home.path().join(".config/pes-bridge/accounts")
+}
+
+/// 명령 하나(--list · --remove …)를 돌려 (성공, 표준 출력)
+async fn cmd(e: &Env, args: &[&str]) -> R<(bool, String)> {
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
+        .args(args)
+        .env("HOME", e.home.path())
+        .env_remove("PES_BRIDGE_CONF")
+        .env("PES_BASE", &e.base)
+        .output()
+        .await?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+fn free_port() -> R<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(l.local_addr()?.port())
+}
+
+/// pes-bridge --add --no-open 을 돌리고, 사람이 브라우저에서 「허용」한 것처럼 callback 에 code 를 보낸다
+async fn add_account(e: &Env, code: &str, port: u16) -> R<(bool, String)> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
+        .args(["--add", "--no-open"])
+        .env("HOME", e.home.path())
+        .env_remove("PES_BRIDGE_CONF")
+        .env("PES_BASE", &e.base)
+        .env("PES_BRIDGE_PORT", port.to_string())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let so = child.stdout.take().ok_or("stdout")?;
+    let mut lines = tokio::io::BufReader::new(so).lines();
+    let mut all = String::new();
+    let mut url = None;
+    while let Ok(Ok(Some(l))) =
+        tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await
+    {
+        all.push_str(&l);
+        all.push('\n');
+        if let Some(u) = l.strip_prefix("AUTHORIZE_URL ") {
+            url = Some(u.to_string());
+            break;
+        }
+    }
+    let url = url.ok_or(format!("허용 주소가 나오지 않았어요: {all}"))?;
+    assert!(
+        !url.contains(OAUTH_7) && !url.contains(KEY),
+        "허용 주소에 토큰이 없어요"
+    );
+    let q = url.split_once('?').map(|x| x.1).unwrap_or_default();
+    let get = |k: &str| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    assert_eq!(get("code_challenge_method"), "S256");
+    assert_eq!(get("client_id"), "cid-test");
+    let redirect = get("redirect_uri");
+    assert_eq!(redirect, format!("http://127.0.0.1:{port}/callback"));
+    let cb = format!("{redirect}?code={code}&state={}", get("state"));
+    let r = reqwest::get(&cb).await?;
+    assert!(r.text().await?.contains("연결했어요"));
+    let st = tokio::time::timeout(Duration::from_secs(20), child.wait()).await??;
+    while let Ok(Ok(Some(l))) =
+        tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+    {
+        all.push_str(&l);
+        all.push('\n');
+    }
+    Ok((st.success(), all))
+}
+
+/// 여러 계정: 예전 한 계정 설치를 옮겨 오고 · 붙이고(OAuth) · 같은 사람은 하나로 · 목록 · 떼기
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_add_list_remove() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    // 예전 Node 브리지의 한 계정 설치(~/.config/pes-bridge/key)
+    std::fs::remove_dir_all(accounts(&e))?;
+    let conf = e.home.path().join(".config/pes-bridge");
+    std::fs::write(conf.join("key"), KEY2)?;
+    let (ok, out) = cmd(&e, &["--list"]).await?;
+    assert!(
+        ok && out.contains("a1  two@example.com"),
+        "예전 연결을 a1 로 옮겨 와요: {out}"
+    );
+    assert!(!conf.join("key").exists() && accounts(&e).join("a1/key").is_file());
+
+    let port = free_port()?;
+    let (ok, out) = add_account(&e, "c7", port).await?;
+    assert!(ok, "{out}");
+    assert!(out.contains("계정 a2 (t22@example.com)"), "{out}");
+    let tok: Value = serde_json::from_str(&std::fs::read_to_string(
+        accounts(&e).join("a2/token.json"),
+    )?)?;
+    assert_eq!(tok.get("access"), Some(&json!(OAUTH_7)));
+    assert_eq!(tok.get("client_id"), Some(&json!("cid-test")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(accounts(&e).join("a2/token.json"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "토큰 파일은 나만 읽어요");
+    }
+    let me: Value =
+        serde_json::from_str(&std::fs::read_to_string(accounts(&e).join("a2/me.json"))?)?;
+    assert_eq!(me.get("id"), Some(&json!(7)));
+
+    // 같은 사람(7)을 다시 「허용」 → PES 는 한 사람에 연결 하나: 예전 폴더(a2)를 지우고 새 연결(a3)로
+    let (ok, out) = add_account(&e, "c7", port).await?;
+    assert!(ok && out.contains("이미 a2 로 붙어 있었어요"), "{out}");
+    assert!(!accounts(&e).join("a2").exists() && accounts(&e).join("a3/token.json").is_file());
+
+    // 다른 사람(9)은 따로 붙는다
+    let (ok, out) = add_account(&e, "c9", port).await?;
+    assert!(ok && out.contains("계정 a4 (nine@example.com)"), "{out}");
+
+    let (_, out) = cmd(&e, &["--list"]).await?;
+    for want in [
+        "a1  two@example.com",
+        "a3  t22@example.com",
+        "a4  nine@example.com",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    // 허용하지 않음(code 틀림) → 실패, 만들던 폴더는 남기지 않는다
+    let (ok, _) = add_account(&e, "bad", port).await?;
+    assert!(!ok);
+    assert!(!accounts(&e).join("a5").exists());
+
+    let (ok, out) = cmd(&e, &["--remove", "t22@example.com"]).await?;
+    assert!(ok && out.contains("계정 a3 을(를) 뗐어요"), "{out}");
+    let (ok, out) = cmd(&e, &["--remove", "a4"]).await?;
+    assert!(ok && out.contains("a4"), "{out}");
+    let (ok, out) = cmd(&e, &["--remove", "a9"]).await?;
+    assert!(!ok && out.contains("없는 계정"), "{out}");
+    let (_, out) = cmd(&e, &["--list"]).await?;
+    assert!(
+        out.contains("a1  two@example.com") && !out.contains("a3") && !out.contains("a4"),
+        "{out}"
+    );
+    Ok(())
+}
+
+/// 상시 실행: 계정 여럿을 함께 붙이고, 끊긴 같은 사람 폴더는 지우고, 떼면 끊고, 더하면 30초 안에 붙는다
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_runs_every_account() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    let acc = accounts(&e);
+    std::fs::create_dir_all(acc.join("a2"))?;
+    std::fs::write(acc.join("a2/key"), KEY2)?;
+    // a3: 끊긴 연결(401) — 예전에 사람 7 이었다(a1 과 같은 사람) → 지운다
+    std::fs::create_dir_all(acc.join("a3"))?;
+    std::fs::write(acc.join("a3/key"), KEY_DEAD)?;
+    std::fs::write(
+        acc.join("a3/me.json"),
+        r#"{"id":7,"email":"t22@example.com"}"#,
+    )?;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let both = wait_for(&e.st, 30, |f| {
+        f.live_open.contains(&"a1".to_string()) && f.live_open.contains(&"a2".to_string())
+    })
+    .await;
+    assert!(both, "두 계정이 알림에 붙어요: {:?}", lock(&e.st).live_open);
+    assert!(
+        !acc.join("a3").exists(),
+        "같은 사람의 끊긴 연결 폴더는 지워요"
+    );
+    assert!(!lock(&e.st).live_open.contains(&"a3".to_string()));
+    // 떼기(a2 폴더 지움)와 더하기(a4) — 30초마다 본다
+    std::fs::remove_dir_all(acc.join("a2"))?;
+    std::fs::create_dir_all(acc.join("a4"))?;
+    std::fs::write(acc.join("a4/key"), KEY3)?;
+    let ok = wait_for(&e.st, 45, |f| {
+        f.live_open.contains(&"a4".to_string()) && f.live_closed.contains(&"a2".to_string())
+    })
+    .await;
+    let _ = child.kill().await;
+    let f = lock(&e.st);
+    assert!(
+        ok,
+        "뗀 계정은 끊고 더한 계정은 붙어요: 붙음 {:?} 끊김 {:?}",
+        f.live_open, f.live_closed
+    );
+    assert!(
+        !f.live_closed.contains(&"a1".to_string()),
+        "다른 계정은 그대로예요"
+    );
+    assert_eq!(f.bad_sig, 0, "계정마다 자기 기기 키로 서명해요");
+    Ok(())
+}
+
+/// 채팅 답 · 다듬기: 라운드와 따로, PES 도구만(pes_local · 웹 없음)
+async fn chat_and_polish(engine: &str) -> R<()> {
+    let e = fake_pes_with(engine, |f| {
+        f.no_round = true;
+        f.chat_on = true;
+        f.polish_on = true;
+    })
+    .await?;
+    let mut child = spawn_bridge(&e, engine, false, false)?;
+    let ok = wait_for(&e.st, 60, |f| {
+        !f.answers.is_empty()
+            && !f.polished.is_empty()
+            && has_log(f, "bridge_chat_end")
+            && has_log(f, "bridge_polish_end")
+    })
+    .await;
+    let _ = child.kill().await;
+    let log = ai_log(&e.log);
+    if let Some(err) = step(&log, "error") {
+        return Err(format!("가짜 AI 오류: {err}").into());
+    }
+    assert!(ok, "{engine}: 채팅 · 다듬기가 끝나지 않았어요");
+    let f = lock(&e.st);
+    assert_eq!(f.answers.first().and_then(|a| a.get("id")), Some(&json!(1)));
+    assert_eq!(
+        f.polished.first().and_then(|a| a.get("text")),
+        Some(&json!("다듬을 글입니다[^ev_abcdefgh234567qr].")),
+        "각주 표시는 그대로"
+    );
+    for k in ["chat", "polish"] {
+        let s = step(&log, k).ok_or(format!("{k} 단계"))?;
+        assert_eq!(
+            s.get("has_local"),
+            Some(&json!(false)),
+            "{engine} {k}: pes_local 을 주지 않아요"
+        );
+        assert_eq!(s.get("only"), Some(&json!(true)));
+        assert!(
+            f.beats.iter().any(|b| b.get("kind") == Some(&json!(k)) && b.get("phase") == Some(&json!("done"))),
+            "{engine} {k}: 끝 신호"
+        );
+        let run = log
+            .iter()
+            .find(|x| x.get("step") == Some(&json!("run")) && x.get("kind") == Some(&json!(k)))
+            .ok_or("run")?;
+        let argv = run.get("argv").map(Value::to_string).unwrap_or_default();
+        match engine {
+            "claude-code" => {
+                assert!(argv.contains("--restricted") && argv.contains("--strict-mcp-config"));
+                assert!(
+                    !argv.contains("WebSearch")
+                        && !argv.contains("WebFetch")
+                        && !argv.contains("pes_local")
+                        && !argv.contains("Bash"),
+                    "{argv}"
+                );
+            }
+            "codex" => {
+                assert!(
+                    argv.contains("web_search=\\\"disabled\\\"")
+                        && argv.contains("network={enabled=false}"),
+                    "{argv}"
+                );
+                assert!(!argv.contains("pes_local"));
+            }
+            _ => {
+                assert_eq!(
+                    run.pointer("/opencode_config/permission/websearch"),
+                    Some(&json!("deny"))
+                );
+                assert_eq!(
+                    run.pointer("/opencode_config/permission/webfetch"),
+                    Some(&json!("deny"))
+                );
+                assert!(run.pointer("/opencode_config/mcp/pes_local").is_none());
+            }
+        }
+        assert_eq!(
+            run.pointer("/env/KOSIS_API_KEY"),
+            Some(&Value::Null),
+            "이 컴퓨터의 조사 도구 키는 넘기지 않아요"
+        );
+    }
+    assert!(
+        f.submits.is_empty() && f.evidence.is_empty(),
+        "라운드는 돌지 않아요"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_polish_claude_code() -> R<()> {
+    chat_and_polish("claude-code").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_polish_codex() -> R<()> {
+    chat_and_polish("codex").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_polish_opencode() -> R<()> {
+    chat_and_polish("opencode").await
+}
+
+/// 가짜 기관 서버 — 받은 apiKey 를 적고, 일부러 응답에 키를 섞는다(중계가 지워야 한다)
+async fn fake_agency() -> R<(String, Arc<Mutex<Vec<String>>>)> {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = Arc::clone(&seen);
+    let app = Router::new().fallback(any(move |uri: axum::http::Uri, h: HeaderMap| {
+        let s = Arc::clone(&s2);
+        async move {
+            let q = uri.query().unwrap_or_default().to_string();
+            let key = url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "apiKey")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            s.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!(
+                    "{} {key} relay-token:{}",
+                    uri.path(),
+                    h.contains_key("x-pes-relay-token")
+                ));
+            jr(
+                StatusCode::OK,
+                json!({ "echo": key, "rows": [{ "value": 51751065 }] }),
+            )
+        }
+    }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", l.local_addr()?);
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    Ok((base, seen))
+}
+
+/// 키 중계: PES 에 등록한 키를 금고로 받아(암호문), 조사 CLI 요청의 자리표시에 끼워 기관에 보낸다 — CLI · AI · 근거 기록에는 키가 없다
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_puts_pes_keys_into_cli_requests() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.tool_keys = true).await?;
+    let (agency, seen) = fake_agency().await?;
+    let mut child = spawn_bridge_with(
+        &e,
+        "claude-code",
+        false,
+        false,
+        &[],
+        &[("PES_RELAY_TEST_UPSTREAM", agency.as_str())],
+    )?;
+    let ok = wait_for(&e.st, 60, |f| {
+        !f.submits.is_empty() && has_log(f, "bridge_round_end") && !f.usage.is_empty()
+    })
+    .await;
+    let _ = child.kill().await;
+    let log = ai_log(&e.log);
+    if let Some(err) = step(&log, "error") {
+        return Err(format!("가짜 AI 오류: {err}").into());
+    }
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).to_vec();
+    let f = lock(&e.st);
+    assert!(
+        ok,
+        "라운드 · 사용량 보고가 끝나지 않았어요: usage {:?}",
+        f.usage
+    );
+    assert_eq!(
+        seen,
+        vec![format!(
+            "/openapi/Param/statisticsParameterData.do {RELAY_KOSIS_KEY} relay-token:false"
+        )],
+        "기관은 실제 키를 받고, 중계 토큰은 기관에 보내지 않아요"
+    );
+    let krec = f
+        .evidence
+        .iter()
+        .find(|x| {
+            x.pointer("/rec/tool") == Some(&json!("pc_kosis"))
+                && x.pointer("/rec/status") == Some(&json!("ok"))
+        })
+        .ok_or("kosis 근거 기록")?;
+    let body = krec
+        .pointer("/rec/parts/0/body")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        body.contains("\"relay\":true") && body.contains("51751065"),
+        "{body}"
+    );
+    assert!(
+        body.contains("__PES_KEY_0__"),
+        "응답에 섞인 실제 키는 자리표시로 바뀌어요: {body}"
+    );
+    assert!(!body.contains(RELAY_KOSIS_KEY), "{body}");
+    assert!(
+        body.contains("\"local_env\":\"\""),
+        "중계 모드 CLI 에는 이 컴퓨터의 키 환경 변수를 주지 않아요: {body}"
+    );
+    let res = step(&log, "results").ok_or("results")?;
+    assert!(
+        !res.to_string().contains(RELAY_KOSIS_KEY),
+        "AI 는 키를 보지 못해요"
+    );
+    let run = step(&log, "run").ok_or("run")?;
+    assert_eq!(
+        run.pointer("/env/PES_RELAY_URL"),
+        Some(&Value::Null),
+        "중계 주소 · 토큰은 AI 가 아니라 조사 CLI 에만 가요"
+    );
+    assert_eq!(run.pointer("/env/PES_RELAY_TOKEN"), Some(&Value::Null));
+    assert_eq!(
+        f.usage.first(),
+        Some(&json!({ "kosis": [{ "id": 11, "calls": 1, "errors": 0, "limited": 0 }] })),
+        "키별 호출 수를 PES 에 올려요"
+    );
+    assert_eq!(f.bad_sig, 0);
     Ok(())
 }

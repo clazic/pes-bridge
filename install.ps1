@@ -1,22 +1,28 @@
-﻿# PES 브리지(pes-bridge) 원클릭 설치 — Windows (PowerShell)
+﻿# PES 브리지(pes-bridge, Rust) 원클릭 설치 — Windows (PowerShell)
 #   irm https://raw.githubusercontent.com/clazic/pes-bridge/main/install.ps1 | iex
 #
-# 하는 일(다시 실행해도 된다 — 없는 것만 설치하고, worker 파일은 최신판으로 바꾼다)
-#   1. 이 저장소를 %USERPROFILE%\.pes\bridge 에 받는다
-#   2. Git(Git Bash) · Node.js 26+ 가 없으면 winget 으로 설치한다(pes-scripts\bootstrap.ps1 — clazic/pes 의 것을 그대로 따라 받는다)
+# 하는 일(다시 실행해도 된다 — 없는 것만 설치하고, 브리지 실행 파일은 최신판으로 바꾼다)
+#   1. 실행 환경 · 조사 도구 스크립트(저장소 setup\ · pes-scripts\bootstrap.ps1)를 %USERPROFILE%\.pes\bridge\setup 에,
+#      실행 파일(pes-bridge.exe · pes-bridge-update.exe)을 %USERPROFILE%\.pes\bridge\bin 에 받는다
+#      (GitHub Releases 의 manifest.json 에 적힌 SHA-256 · 크기를 확인한다. 서명 확인은 업데이터 pes-bridge-update 가 한다)
+#   2. Git(Git Bash) · Node.js 26+ 가 없으면 winget 으로 설치한다 — Codex · OpenCode · 조사 도구(korean-law · kordoc)는 Node 로 돈다
 #   3. Claude Code 가 없으면 공식 설치기(https://claude.ai/install.ps1)로 받고, 로그인이 안 돼 있으면 로그인 창을 연다
-#   4. 조사 도구(kosis · vworld · sgis · korean-law · kordoc)를 설치한다(worker\tools.ps1)
+#   4. 조사 도구(kosis · vworld · sgis · korean-law · kordoc)를 설치한다(setup\tools.ps1)
 #   5. 브라우저 ego lite 가 없으면 내려받기 페이지를 연다(Windows 는 설치 스크립트가 없다)
 #   6. API 키(KOSIS · VWorld · SGIS · LAW_OC)를 단계별로 묻는다(처음 · 빠진 키가 있을 때)
-#   7. 작업 스케줄러에 「PES Bridge」를 등록해 로그인하면 창 없이 켜지게 한다(꺼지면 5초 뒤 다시 켠다)
-# 환경변수: PES_BRIDGE_REPO(기본 clazic/pes-bridge) · PES_BRIDGE_SRC(받지 않고 이 폴더를 쓴다 — 시험용)
+#   7. 옛 Node 브리지(worker.mjs · 「PES Worker」)를 지우고, 작업 스케줄러에 「PES Bridge」(로그인하면 창 없이 켜고, 꺼지면 5초 뒤 다시)와
+#      「PES Bridge Update」(30분마다)를 등록한다
+# 연결: 예전 연결(%USERPROFILE%\.config\pes-bridge · pes-worker)은 그대로 옮겨 쓴다 — 다시 「허용」하지 않아도 된다
+# 환경변수: PES_BRIDGE_REPO(기본 clazic/pes-bridge) · PES_BRIDGE_SRC(스크립트를 받지 않고 이 폴더를 쓴다 — 시험용)
+#           PES_BRIDGE_BIN · PES_BRIDGE_UPDATE_BIN(실행 파일을 받지 않고 이 파일을 쓴다 — 시험 · 직접 빌드)
 #           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · 작업 등록을 건너뛴다)
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Repo = if ($env:PES_BRIDGE_REPO) { $env:PES_BRIDGE_REPO } else { "clazic/pes-bridge" }
 $Dest = Join-Path $env:USERPROFILE ".pes\bridge"
-$Here = Join-Path $Dest "worker"
+$Bin = Join-Path $Dest "bin"
+$Setup = Join-Path $Dest "setup"
 $Test = [bool]$env:PES_BRIDGE_TEST
 $Interactive = (-not $Test) -and (-not $env:CI) -and [Environment]::UserInteractive
 $PsExe = (Get-Process -Id $PID).Path
@@ -33,30 +39,69 @@ function Refresh-Path {
 function Show($line) {
   if ($line -like "OK *" -or $line -like "INSTALLED *") { Ok $line } elseif ($line -like "FAIL *" -or $line -like "MISSING *") { Fail $line } elseif ($line -like "USER *") { Warn $line } elseif ($line -like "KEY *") { Warn $line } else { Write-Host "  $line" }
 }
+# 돌고 있는 브리지 · 업데이터 · 옛 Node 판을 끈다 — Windows 는 돌고 있는 exe 를 바꿀 수 없다
+function Stop-Bridge {
+  Get-CimInstance Win32_Process -Filter "Name='wscript.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*pes*run*.vbs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*worker.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  foreach ($n in @("pes-bridge", "pes-bridge-update")) { Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Bin\*" } | Stop-Process -Force -ErrorAction SilentlyContinue }
+}
+# 실행 파일 넣기: 같은 폴더 임시 이름 → 이름 바꾸기
+function Put-Bin($src, $name) {
+  $tmp = Join-Path $Bin ".$name.new"
+  Copy-Item $src $tmp -Force
+  Move-Item $tmp (Join-Path $Bin $name) -Force
+}
 
 & {
 Write-Host "PES 브리지(pes-bridge) 설치 ($Repo)" -ForegroundColor Cyan
 
-Step 1 "worker 받기 → $Dest"
-New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-if ($env:PES_BRIDGE_SRC) {
-  Copy-Item -Path (Join-Path $env:PES_BRIDGE_SRC "*") -Destination $Dest -Recurse -Force
-} else {
+Step 1 "받기 → $Dest"
+New-Item -ItemType Directory -Force -Path $Bin, $Setup | Out-Null
+$src = $null; $tmp = $null
+if ($env:PES_BRIDGE_SRC) { $src = $env:PES_BRIDGE_SRC } else {
   $zip = Join-Path $env:TEMP "pes-bridge-$(Get-Random).zip"; $tmp = Join-Path $env:TEMP "pes-bridge-$(Get-Random)"
   try {
     Invoke-WebRequest "https://codeload.github.com/$Repo/zip/refs/heads/main" -OutFile $zip -UseBasicParsing
     Expand-Archive $zip -DestinationPath $tmp -Force
-    $top = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    Copy-Item -Path (Join-Path $top.FullName "*") -Destination $Dest -Recurse -Force
+    $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
   } catch { Fail "받지 못했어요: $($_.Exception.Message)"; Stop-Install; return }
-  finally { Remove-Item $zip, $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  finally { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
 }
-if (-not (Test-Path (Join-Path $Here "worker.mjs"))) { Fail "worker.mjs 가 없어요 ($Here)"; Stop-Install; return }
-Ok $Dest
+Copy-Item -Path (Join-Path $src "setup\*") -Destination $Setup -Recurse -Force
+Copy-Item -Path (Join-Path $src "pes-scripts\bootstrap.ps1") -Destination $Setup -Force
+if ($tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+if (-not (Test-Path (Join-Path $Setup "tools.ps1"))) { Fail "setup\tools.ps1 이 없어요 ($Setup)"; Stop-Install; return }
+Stop-Bridge
+if ($env:PES_BRIDGE_BIN) {
+  Put-Bin $env:PES_BRIDGE_BIN "pes-bridge.exe"
+  if ($env:PES_BRIDGE_UPDATE_BIN) { Put-Bin $env:PES_BRIDGE_UPDATE_BIN "pes-bridge-update.exe" }
+} else {
+  $plat = "windows-x86_64"  # Windows ARM 은 x64 에뮬레이션으로 돈다
+  $rel = "https://github.com/$Repo/releases/latest/download"
+  $dl = Join-Path $env:TEMP "pes-bridge-dl-$(Get-Random)"; New-Item -ItemType Directory -Force -Path $dl | Out-Null
+  try {
+    $man = Invoke-RestMethod "$rel/manifest.json" -UseBasicParsing
+    foreach ($k in @(@{ kind = "bridge"; name = "pes-bridge.exe" }, @{ kind = "updater"; name = "pes-bridge-update.exe" })) {
+      $a = $man.artifacts.$plat.($k.kind)
+      if (-not $a -or -not $a.file -or -not $a.sha256) { if ($k.kind -eq "bridge") { throw "릴리스에 이 컴퓨터($plat)용 브리지가 없어요" } else { Warn "업데이터가 릴리스에 없어 건너뛰어요"; continue } }
+      if ($a.file -match '[\\/]') { throw "릴리스 목록의 파일 이름이 맞지 않아요: $($a.file)" }
+      $f = Join-Path $dl $k.name
+      Invoke-WebRequest "$rel/$($a.file)" -OutFile $f -UseBasicParsing
+      if ((Get-FileHash $f -Algorithm SHA256).Hash.ToLower() -ne "$($a.sha256)".ToLower()) { throw "$($k.name) 의 SHA-256 이 목록과 달라요 — 설치하지 않아요" }
+      if ($a.size -and (Get-Item $f).Length -ne [int64]$a.size) { throw "$($k.name) 의 크기가 목록과 달라요 — 설치하지 않아요" }
+      Put-Bin $f $k.name
+    }
+  } catch { Fail "실행 파일을 받지 못했어요: $($_.Exception.Message)"; Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue; Stop-Install; return }
+  Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue
+}
+$Exe = Join-Path $Bin "pes-bridge.exe"
+$ver = & $Exe --version 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $ver) { Fail "받은 브리지가 뜨지 않아요(--version) — 설치를 멈춰요"; Stop-Install; return }
+Ok "pes-bridge $ver"
 
 Step 2 "기본 도구 (Git · Node.js 26 이상)"
 $nodeCmd = $null
-& $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Dest "pes-scripts\bootstrap.ps1") | ForEach-Object {
+& $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Setup "bootstrap.ps1") | ForEach-Object {
   $l = "$_"
   if ($l -like "NODE *") { $nodeCmd = $l.Substring(5).Trim() }
   elseif ($l -like "FAIL node*") { Warn "winget 으로 Node.js 를 설치하지 못했어요 — nodejs.org 공식 파일로 받아요" }
@@ -103,7 +148,7 @@ else {
   Ok "claude $(& $Claude --version 2>$null)"
   $st = & $Claude auth status 2>$null | Out-String
   if ($st -match '"loggedIn":\s*true') { Ok "로그인돼 있어요" }
-  elseif ($Interactive) { Warn "로그인 창을 열어요 — 브라우저에서 로그인을 마쳐 주세요(worker 가 이 로그인으로 일해요)"; & $Claude auth login }
+  elseif ($Interactive) { Warn "로그인 창을 열어요 — 브라우저에서 로그인을 마쳐 주세요(브리지가 이 로그인으로 일해요)"; & $Claude auth login }
   else { Warn "로그인이 필요해요 — PowerShell 에서 claude 를 한 번 실행해 로그인해 주세요" }
 }
 
@@ -120,59 +165,63 @@ foreach ($e in @(@{ n = "codex"; pkg = "@openai/codex"; login = "codex login" },
 }
 
 Step 4 "조사 도구 (kosis · vworld · sgis · korean-law · kordoc)"
-& $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here "tools.ps1") install | ForEach-Object { Show "$_" }
+& $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Setup "tools.ps1") install | ForEach-Object { Show "$_" }
 
 Step 5 "브라우저 (ego lite)"
-if ($Interactive) { & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here "tools.ps1") ego | ForEach-Object { Show "$_" } } else { Write-Host "  건너뜀" }
+if ($Interactive) { & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Setup "tools.ps1") ego | ForEach-Object { Show "$_" } } else { Write-Host "  건너뜀" }
 
 Step 6 "API 키"
 if ($Interactive) {
-  $missing = & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here "tools.ps1") check | Where-Object { "$_" -like "KEY *" }
-  if (-not (Test-Path "$env:USERPROFILE\.pes\worker-keys-asked") -or $missing) { & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Here "tools.ps1") keys } else { Ok "모두 등록돼 있어요" }
-} else { Write-Host "  건너뜀 — 나중에: powershell -ExecutionPolicy Bypass -File `"$Here\tools.ps1`" keys" }
+  $missing = & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Setup "tools.ps1") check | Where-Object { "$_" -like "KEY *" }
+  if (-not (Test-Path "$env:USERPROFILE\.pes\worker-keys-asked") -or $missing) { & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Setup "tools.ps1") keys } else { Ok "모두 등록돼 있어요" }
+} else { Write-Host "  건너뜀 — 나중에: powershell -ExecutionPolicy Bypass -File `"$Setup\tools.ps1`" keys" }
 
-Step 7 "자동 실행 (작업 스케줄러 「PES Bridge」)"
+Step 7 "옛 Node 브리지 지우기 · 자동 실행 (작업 스케줄러 「PES Bridge」 · 「PES Bridge Update」)"
 # 예전 이름(pes-worker · 「PES Worker」)으로 설치돼 있으면 정리한다 — 연결 토큰은 새 폴더로 옮겨 다시 「허용」하지 않아도 되게
 Unregister-ScheduledTask -TaskName "PES Worker" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "PES Worker.lnk") -ErrorAction SilentlyContinue
 $OldCfg = Join-Path $env:USERPROFILE ".config\pes-worker"; $NewCfg = Join-Path $env:USERPROFILE ".config\pes-bridge"
-if ((Test-Path $OldCfg) -and -not (Test-Path (Join-Path $NewCfg "token.json")) -and -not (Test-Path (Join-Path $NewCfg "key"))) { New-Item -ItemType Directory -Force -Path $NewCfg | Out-Null; Copy-Item -Path (Join-Path $OldCfg "*") -Destination $NewCfg -Force -ErrorAction SilentlyContinue; Ok "연결 토큰을 새 폴더로 옮겼어요" }
+if ((Test-Path $OldCfg) -and -not (Test-Path (Join-Path $NewCfg "token.json")) -and -not (Test-Path (Join-Path $NewCfg "key")) -and -not (Get-ChildItem (Join-Path $NewCfg "accounts") -ErrorAction SilentlyContinue)) { New-Item -ItemType Directory -Force -Path $NewCfg | Out-Null; Copy-Item -Path (Join-Path $OldCfg "*") -Destination $NewCfg -Force -ErrorAction SilentlyContinue; Ok "연결 토큰을 새 폴더로 옮겼어요" }
+# 옛 Node 판 파일(설치 폴더 바로 아래의 저장소 복사본 · .pes\worker). 연결 설정은 건드리지 않는다
+foreach ($f in @("worker", "pes-scripts", ".github", "README.md", "RELAY.md", "LICENSE", "install.sh", "install.ps1", "uninstall.sh", "uninstall.ps1", ".rev", ".gitignore", "AGENTS.md", "Cargo.toml", "Cargo.lock")) {
+  $p = Join-Path $Dest $f; if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue; Ok "옛 Node 판 파일을 지웠어요: $f" }
+}
 if (-not $Test) { Remove-Item (Join-Path $env:USERPROFILE ".pes\worker") -Recurse -Force -ErrorAction SilentlyContinue }
-# 창 없이 node worker.mjs 를 돌리는 VBScript — 끝나면 5초 뒤 다시 켠다. 로그는 %LOCALAPPDATA%\pes-bridge\worker.log
+# 창 없이 pes-bridge.exe 를 돌리는 VBScript — 끝나면(업데이트 뒤 포함) 5초 뒤 다시 켠다. 로그는 %LOCALAPPDATA%\pes-bridge\bridge.log
 $LogDir = Join-Path $env:LOCALAPPDATA "pes-bridge"; New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$Vbs = Join-Path $Here "run.vbs"
-$cmd = "cmd /c chcp 65001 >nul & `"`"$Node`"`" `"`"$Here\worker.mjs`"`" >> `"`"$LogDir\worker.log`"`" 2>&1"
-$vb = @"
-' PES 브리지(pes-bridge) — 창 없이 실행하고, 끝나면 5초 뒤 다시 켠다 (install.ps1 이 만든다)
-Set sh = CreateObject("WScript.Shell")
-Do
-  sh.Run "$cmd", 0, True
-  WScript.Sleep 5000
-Loop
-"@
-[IO.File]::WriteAllText($Vbs, $vb, (New-Object Text.UnicodeEncoding($false, $true)))
-if ($Test) { Write-Host "  건너뜀(PES_BRIDGE_TEST) — $Vbs 만 만들었어요"; Write-Host "`n완료(시험)"; return }
-$Task = "PES Bridge"
-Get-CimInstance Win32_Process -Filter "Name='wscript.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*pes*run.vbs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*worker.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-$registered = $false
+function Write-Vbs($path, $exe, $log, $loop) {
+  $cmd = "cmd /c chcp 65001 >nul & `"`"$exe`"`" >> `"`"$log`"`" 2>&1"
+  $body = if ($loop) { "Do`r`n  sh.Run `"$cmd`", 0, True`r`n  WScript.Sleep 5000`r`nLoop" } else { "sh.Run `"$cmd`", 0, True" }
+  $vb = "' PES 브리지(pes-bridge) — 창 없이 실행 (install.ps1 이 만든다)`r`nSet sh = CreateObject(`"WScript.Shell`")`r`n$body`r`n"
+  [IO.File]::WriteAllText($path, $vb, (New-Object Text.UnicodeEncoding($false, $true)))
+}
+$Vbs = Join-Path $Dest "run.vbs"
+Write-Vbs $Vbs $Exe (Join-Path $LogDir "bridge.log") $true
+$UExe = Join-Path $Bin "pes-bridge-update.exe"
+$UVbs = Join-Path $Dest "run-update.vbs"
+if (Test-Path $UExe) { Write-Vbs $UVbs $UExe (Join-Path $LogDir "update.log") $false }
+if ($Test) { Write-Host "  건너뜀(PES_BRIDGE_TEST) — $Vbs 만 만들었어요"; & $Exe --check | ForEach-Object { Write-Host "  $_" }; Write-Host "`n완료(시험)"; return }
+$User = "$env:USERDOMAIN\$env:USERNAME"
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+$principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
 try {
-  $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$Vbs`""
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-  $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName $Task -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "PES 브리지(pes-bridge) — https://github.com/$Repo" -Force -ErrorAction Stop | Out-Null
-  Start-ScheduledTask -TaskName $Task -ErrorAction Stop
-  $registered = $true; Ok "작업 스케줄러에 등록하고 켰어요: $Task"
+  Register-ScheduledTask -TaskName "PES Bridge" -Action (New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$Vbs`"") -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $User) -Settings $settings -Principal $principal -Description "PES 브리지(pes-bridge) — https://github.com/$Repo" -Force -ErrorAction Stop | Out-Null
+  Start-ScheduledTask -TaskName "PES Bridge" -ErrorAction Stop
+  Ok "작업 스케줄러에 등록하고 켰어요: PES Bridge"
+  if (Test-Path $UExe) {
+    $t1 = New-ScheduledTaskTrigger -AtLogOn -User $User
+    $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(30) -RepetitionInterval (New-TimeSpan -Minutes 30)
+    Register-ScheduledTask -TaskName "PES Bridge Update" -Action (New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$UVbs`"") -Trigger @($t1, $t2) -Settings $settings -Principal $principal -Description "PES 브리지 업데이터(pes-bridge-update) — 30분마다" -Force -ErrorAction Stop | Out-Null
+    Ok "작업 스케줄러에 등록했어요: PES Bridge Update(30분마다)"
+  }
 } catch {
-  # 작업 스케줄러를 쓸 수 없으면(회사 정책 등) 시작프로그램 폴더에 넣는다
-  $startup = [Environment]::GetFolderPath("Startup")
-  $lnk = Join-Path $startup "PES Bridge.lnk"
-  $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $s.TargetPath = "wscript.exe"; $s.Arguments = "`"$Vbs`""; $s.WorkingDirectory = $Here; $s.Save()
+  # 작업 스케줄러를 쓸 수 없으면(회사 정책 등) 시작프로그램 폴더에 넣는다(업데이터는 브리지가 부른다 — 티켓 24)
+  $lnk = Join-Path ([Environment]::GetFolderPath("Startup")) "PES Bridge.lnk"
+  $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $s.TargetPath = "wscript.exe"; $s.Arguments = "`"$Vbs`""; $s.WorkingDirectory = $Dest; $s.Save()
   Start-Process wscript.exe -ArgumentList "`"$Vbs`""
   Warn "작업 스케줄러에 등록하지 못해 시작프로그램에 넣고 켰어요: $lnk"
 }
 if (-not ((Test-Path "$env:USERPROFILE\.config\pes-bridge\key") -or (Test-Path "$env:USERPROFILE\.config\pes-bridge\token.json") -or (Get-ChildItem "$env:USERPROFILE\.config\pes-bridge\accounts" -ErrorAction SilentlyContinue))) { Warn "곧 브라우저에 PES 「허용」 화면이 열려요 — 허용을 누르면 PES 브리지가 스스로 연결해요." }
-Write-Host "`n완료. 로그: Get-Content `"$LogDir\worker.log`" -Wait -Tail 20   (「PES 알림에 붙었어요」가 보이면 연결된 거예요)" -ForegroundColor Cyan
-Write-Host "PES 계정을 더 붙이려면: & `"$Node`" `"$Here\worker.mjs`" --add   (보기 --list · 떼기 --remove <번호>)"
+Write-Host "`n완료. 로그: Get-Content `"$LogDir\bridge.log`" -Wait -Tail 20   (「PES 알림에 붙었어요」가 보이면 연결된 거예요)" -ForegroundColor Cyan
+Write-Host "PES 계정을 더 붙이려면: & `"$Exe`" --add   (보기 --list · 떼기 --remove <번호|이메일> · 다른 브라우저에서 허용 --add --no-open)"
 }

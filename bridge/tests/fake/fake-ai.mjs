@@ -25,16 +25,18 @@ let pes, token, local, ltoken, ocfg = null
 const envsub = (s) => String(s ?? '').replace(/\{env:([A-Z_]+)\}/g, (_, k) => env[k] ?? '')
 if (engine === 'claude-code') {
   const cfg = JSON.parse(readFileSync(val('--mcp-config'), 'utf8')).mcpServers
-  pes = cfg.pes.url; token = cfg.pes.headers.Authorization.replace(/^Bearer /, ''); local = cfg.pes_local.url; ltoken = cfg.pes_local.headers.Authorization.replace(/^Bearer /, '')
+  pes = cfg.pes.url; token = cfg.pes.headers.Authorization.replace(/^Bearer /, ''); local = cfg.pes_local?.url; ltoken = cfg.pes_local?.headers.Authorization.replace(/^Bearer /, '')
 } else if (engine === 'codex') {
   pes = cval('mcp_servers.pes.url'); token = env.PES_MCP_TOKEN; local = cval('mcp_servers.pes_local.url'); ltoken = env[cval('mcp_servers.pes_local.bearer_token_env_var')]
 } else {
   ocfg = JSON.parse(readFileSync(env.OPENCODE_CONFIG, 'utf8'))
-  pes = ocfg.mcp.pes.url; token = env.PES_MCP_TOKEN; local = ocfg.mcp.pes_local.url; ltoken = envsub(ocfg.mcp.pes_local.headers.Authorization).replace(/^Bearer /, '')
+  pes = ocfg.mcp.pes.url; token = env.PES_MCP_TOKEN; local = ocfg.mcp.pes_local?.url; ltoken = local ? envsub(ocfg.mcp.pes_local.headers.Authorization).replace(/^Bearer /, '') : undefined
 }
-note({ step: 'run', engine, argv, cwd: process.cwd(), prompt_has_pes_local: prompt.includes('pes_local'), opencode_config: ocfg,
+// 일 갈래 — 프롬프트로 안다(채팅 답 · 다듬기 · 라운드)
+const kind = prompt.includes('지금은 채팅 답') ? 'chat' : prompt.includes('다듬기만 한다') ? 'polish' : 'round'
+note({ step: 'run', kind, engine, argv, cwd: process.cwd(), prompt_has_pes_local: prompt.includes('pes_local'), opencode_config: ocfg,
   local_url: local, local_token_on_cmdline: argv.some((a) => ltoken && a.includes(ltoken)),
-  env: { OPENCODE_DISABLE_PROJECT_CONFIG: env.OPENCODE_DISABLE_PROJECT_CONFIG ?? null, OPENCODE_DISABLE_CLAUDE_CODE: env.OPENCODE_DISABLE_CLAUDE_CODE ?? null, LAW_OC: env.LAW_OC ?? null, KOSIS_API_KEY: env.KOSIS_API_KEY ?? null, PES_MCP_TOKEN: !!env.PES_MCP_TOKEN } })
+  env: { OPENCODE_DISABLE_PROJECT_CONFIG: env.OPENCODE_DISABLE_PROJECT_CONFIG ?? null, OPENCODE_DISABLE_CLAUDE_CODE: env.OPENCODE_DISABLE_CLAUDE_CODE ?? null, LAW_OC: env.LAW_OC ?? null, KOSIS_API_KEY: env.KOSIS_API_KEY ?? null, PES_RELAY_URL: env.PES_RELAY_URL ?? null, PES_RELAY_TOKEN: env.PES_RELAY_TOKEN ?? null, PES_MCP_TOKEN: !!env.PES_MCP_TOKEN } })
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n')
 const toolEvent = (name, command) => {
@@ -56,9 +58,24 @@ const call = async (url, name, args, auth) => {
   return { isError: !!r.isError, text, data: r.structuredContent ?? (() => { try { return JSON.parse(text) } catch { return null } })() }
 }
 
+const finish = (text) => {
+  if (engine === 'claude-code') out({ type: 'result', subtype: 'success', result: text })
+  else if (engine === 'codex') out({ type: 'item.completed', item: { type: 'agent_message', text } })
+  else out({ type: 'text', part: { text } })
+}
 try {
   out(engine === 'claude-code' ? { type: 'system', subtype: 'init' } : engine === 'codex' ? { type: 'turn.started' } : { type: 'step_start' })
   await rpc(pes, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-ai' } }, token)
+  if (kind !== 'round') {
+    // 채팅 · 다듬기: PES 도구만 — pes_local 이 없어야 한다
+    const work = (await call(pes, 'pending_work', {}, token)).data
+    const done = []
+    if (kind === 'chat') for (const c of work.chats) { await call(pes, 'get_project', { slug: c.slug }, token); await call(pes, 'answer_chat', { slug: c.slug, id: c.id, text: '조사 1라운드를 하고 있어요.' }, token); done.push(c.id) }
+    else for (const p of work.polish) { const g = (await call(pes, 'get_polish', { slug: p.slug, max: 6 }, token)).data; for (const x of g.pieces) { await call(pes, 'submit_polish', { slug: p.slug, id: x.id, text: x.text.replace('이다', '입니다') }, token); done.push(x.id) } }
+    note({ step: kind, done, has_local: !!local, only: prompt.includes('맡은 프로젝트') })
+    finish(kind === 'chat' ? '채팅에 답했어요' : '다듬었어요')
+    process.exit(0)
+  }
   const work = (await call(pes, 'pending_work', {}, token)).data
   const it = work.new[0]
   const { slug, stage } = it

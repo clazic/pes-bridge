@@ -2,6 +2,7 @@
 use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Paths {
     /// ~/.config/pes-bridge — 계정 · 설정 (PES_BRIDGE_CONF 로 바꿀 수 있다)
     pub conf: PathBuf,
@@ -21,14 +22,19 @@ impl Paths {
         let conf = std::env::var_os("PES_BRIDGE_CONF")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config").join("pes-bridge"));
+        Ok(Self::at(home, conf))
+    }
+
+    /// 홈 · 설정 폴더를 정해 만든다(시험도 쓴다)
+    pub fn at(home: PathBuf, conf: PathBuf) -> Self {
         let pes = home.join(".pes");
-        Ok(Self {
+        Self {
             accounts: conf.join("accounts"),
             docs: pes.join("docs"),
             work: pes.join("work"),
             conf,
             home,
-        })
+        }
     }
 
     /// 조사 도구 사용법(스킬) 폴더 — 있는 것만. AI 는 읽기만 한다.

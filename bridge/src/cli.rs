@@ -1,11 +1,25 @@
 //! 조사 CLI 인자 검사 · 이 컴퓨터 키 확인 · 출력에서 키 지우기.
 //! - 하위 명령은 조회 계열만 허용한다(각 CLI --help 로 정함, 2026-11-28 판). 설정 · 업데이트 · 배치 · 지도 · 차트 · 대화형 등은 거부.
 //! - 파일을 읽거나 쓰는 플래그(-o --output --input --from --config --db --shp --outputPath …)는 거부한다 — AI 가 브리지를 통해 파일을 읽고 쓰지 못하게.
-//! - 키 중계(티켓 23) 전까지 조사 CLI 는 이 컴퓨터 CLI 의 키로 돈다. 키가 없으면 그 도구는 분명한 까닭으로 실패한다.
+//! - 키: PES 에 등록한 키가 있으면 로컬 중계(relay.rs, RELAY.md)로 끼워 넣는다(티켓 23). 키를 받지 못하면(예전 서버) 이 컴퓨터 CLI 의 키로 돈다 —
+//!   그때 키가 없으면 그 도구는 분명한 까닭으로 실패한다.
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use std::path::Path;
+
+/// 조사 CLI · AI 프로세스에 넘기지 않는 이 컴퓨터의 조사 도구 키 환경 변수(중계 모드 · AI 실행)
+pub const LOCAL_KEY_ENV: [&str; 9] = [
+    "LAW_OC",
+    "KOREAN_LAW_API_KEY",
+    "KOSIS_API_KEY",
+    "KOSIS_API_KEYS",
+    "SGIS_CONSUMER_KEY",
+    "SGIS_CONSUMER_SECRET",
+    "SGIS_API_KEYS",
+    "VWORLD_API_KEYS",
+    "VWORLD_DOMAIN",
+];
 
 struct Rule {
     bin: &'static str,
@@ -272,7 +286,7 @@ pub fn local_keys(tool: &str, home: &Path) -> Vec<String> {
 pub fn missing_key(tool: &str, home: &Path) -> Option<String> {
     let r = rule(tool)?;
     local_keys(tool, home).is_empty().then(|| {
-        format!("이 컴퓨터의 {} 에 키가 없어 조회하지 못해요. PES 키 중계(티켓 23)가 붙기 전에는 이 컴퓨터 CLI 에 키를 넣어야 해요: {}", r.bin, r.key_hint)
+        format!("이 컴퓨터의 {} 에 키가 없어 조회하지 못해요. PES 「도구」에 키를 넣으면 PES 키로 조회해요(키 중계). 이 컴퓨터 CLI 에 넣으려면: {}", r.bin, r.key_hint)
     })
 }
 

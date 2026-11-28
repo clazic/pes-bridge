@@ -13,6 +13,56 @@ pub enum Engine {
     OpenCode,
 }
 
+/// 일 갈래 — 라운드(조사 · 집필), 채팅 답, 「한글로 열기」 다듬기
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Round,
+    Chat,
+    Polish,
+}
+
+impl Kind {
+    /// 동작 신호(beat)의 kind
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Chat => "chat",
+            Self::Polish => "polish",
+        }
+    }
+    pub fn ko(self) -> &'static str {
+        match self {
+            Self::Round => "라운드",
+            Self::Chat => "채팅 답",
+            Self::Polish => "스킬대로 다듬기",
+        }
+    }
+    /// Claude Code 에서 쓰는 PES 도구(Node 브리지와 같다). 라운드는 mcp__pes 전체
+    pub fn claude_tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Round => &["mcp__pes"],
+            Self::Chat => &[
+                "mcp__pes__pending_work",
+                "mcp__pes__answer_chat",
+                "mcp__pes__get_chat_file",
+                "mcp__pes__get_project",
+                "mcp__pes__list_items",
+                "mcp__pes__get_item",
+                "mcp__pes__update_item",
+                "mcp__pes__get_skill",
+                "mcp__pes__my_docs_search",
+                "mcp__pes__law_notice_search",
+                "mcp__pes__law_notice_text",
+            ],
+            Self::Polish => &[
+                "mcp__pes__pending_work",
+                "mcp__pes__get_polish",
+                "mcp__pes__submit_polish",
+            ],
+        }
+    }
+}
+
 /// 셸에서 허용하는 보조 명령(이 컴퓨터 안의 글만 다룬다)
 pub const SHELL_OK: [&str; 3] = ["jq", "grep", "cat"];
 
@@ -495,6 +545,171 @@ pub fn opencode_env(cfg: &Path, xdg: &Path) -> Vec<(String, String)> {
     ]
 }
 
+// ── 채팅 답 · 다듬기(티켓 23) ── 조사를 하지 않는다: pes_local · 웹 검색 · 웹 가져오기 · 셸 없이 PES 도구만.
+// 막는 것은 라운드와 같은 판 확인(support)을 거친다. 모델은 고르지 않았으면 Claude 는 sonnet(Node 브리지와 같다), Codex 는 내 설정의 model.
+
+/// Claude Code 의 MCP 설정(채팅 · 다듬기) — PES 하나만
+pub fn claude_task_mcp(base: &str, key: &str) -> Value {
+    json!({ "mcpServers": {
+        "pes": { "type": "http", "url": format!("{base}/mcp"), "headers": { "Authorization": format!("Bearer {key}") } },
+    } })
+}
+
+pub fn claude_task_args(s: &Spec, mcp_cfg: &Path, kind: Kind) -> Vec<String> {
+    let rule = |p: &PathBuf| {
+        let a = crate::paths::slash(p);
+        let a = a.trim_start_matches('/');
+        if p.is_dir() {
+            format!("Read(//{a}/**)")
+        } else {
+            format!("Read(//{a})")
+        }
+    };
+    let deny: Vec<String> = s.deny_read.iter().map(rule).collect();
+    let settings = json!({ "permissions": { "deny": deny } });
+    let mut a: Vec<String> = ["-p", "--restricted", "--tools", "Read", "--mcp-config"]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    a.push(crate::paths::slash(mcp_cfg));
+    a.extend([
+        "--strict-mcp-config".to_string(),
+        "--allowedTools".to_string(),
+    ]);
+    a.extend(kind.claude_tools().iter().map(|x| x.to_string()));
+    a.extend([
+        "--permission-prompts".to_string(),
+        "none".to_string(),
+        "--no-session-persistence".to_string(),
+        "--settings".to_string(),
+        settings.to_string(),
+        "--model".to_string(),
+        s.model.unwrap_or("sonnet").to_string(),
+    ]);
+    if let Some(e) = s.effort {
+        a.extend(["--effort".to_string(), e.to_string()]);
+    }
+    a.extend(
+        [
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+        .iter()
+        .map(|x| x.to_string()),
+    );
+    a
+}
+
+pub fn codex_task_args(s: &Spec) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--disable",
+        "hooks",
+        "-c",
+        "approval_policy=\"never\"",
+        // 채팅 · 다듬기는 웹을 쓰지 않는다
+        "-c",
+        "web_search=\"disabled\"",
+        "--disable",
+        "apps",
+        "--disable",
+        "browser_use",
+        "--disable",
+        "computer_use",
+        "--disable",
+        "in_app_browser",
+        "--disable",
+        "image_generation",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "goals",
+    ]
+    .iter()
+    .map(|x| x.to_string())
+    .collect();
+    if let Some(m) = s.model {
+        a.extend(["-m".to_string(), m.to_string()]);
+    }
+    if let Some(e) = s.effort {
+        a.extend([
+            "-c".to_string(),
+            format!("model_reasoning_effort={}", toml_str(e)),
+        ]);
+    }
+    if s.windows {
+        a.extend([
+            "-s".to_string(),
+            "workspace-write".to_string(),
+            "-c".to_string(),
+            "sandbox_workspace_write.network_access=false".to_string(),
+        ]);
+    } else {
+        let fs = [
+            (":root".to_string(), "read"),
+            (crate::paths::slash(s.home), "deny"),
+            (":workspace_roots".to_string(), "write"),
+            (":tmpdir".to_string(), "write"),
+        ];
+        let body = fs
+            .iter()
+            .map(|(k, v)| format!("{}={}", toml_str(k), toml_str(v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        a.extend([
+            "-c".to_string(),
+            "default_permissions=\"pes\"".to_string(),
+            "-c".to_string(),
+            format!("permissions.pes={{filesystem={{{body}}},network={{enabled=false}}}}"),
+        ]);
+    }
+    a.extend([
+        "-c".to_string(),
+        format!(
+            "mcp_servers.pes.url={}",
+            toml_str(&format!("{}/mcp", s.base))
+        ),
+        "-c".to_string(),
+        "mcp_servers.pes.bearer_token_env_var=\"PES_MCP_TOKEN\"".to_string(),
+        "-c".to_string(),
+        "shell_environment_policy.exclude=[\"PES_MCP_TOKEN\"]".to_string(),
+        "-c".to_string(),
+        "mcp_servers.pes.default_tools_approval_mode=\"approve\"".to_string(),
+        "-C".to_string(),
+        crate::paths::slash(s.work),
+        "-".to_string(),
+    ]);
+    a
+}
+
+/// OpenCode 설정(채팅 · 다듬기) — PES 하나, 웹 · 셸 · 파일 고치기 · 작업 폴더 밖 읽기 모두 끈다
+pub fn opencode_task_config(s: &Spec, carry: Map<String, Value>) -> Value {
+    let mut cfg = carry;
+    cfg.insert(
+        "$schema".to_string(),
+        json!("https://opencode.ai/config.json"),
+    );
+    if let Some(m) = s.model {
+        cfg.insert("model".to_string(), json!(m));
+    }
+    cfg.insert(
+        "mcp".to_string(),
+        json!({ "pes": { "type": "remote", "url": format!("{}/mcp", s.base), "headers": { "Authorization": "Bearer {env:PES_MCP_TOKEN}" }, "oauth": false, "enabled": true } }),
+    );
+    cfg.insert(
+        "permission".to_string(),
+        json!({ "edit": "deny", "webfetch": "deny", "websearch": "deny", "task": "deny", "execute": "deny", "automation": "deny", "generate_image": "deny", "generate_video": "deny",
+                "external_directory": { "*": "deny" }, "bash": { "*": "deny" } }),
+    );
+    Value::Object(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +857,51 @@ mod tests {
             "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
             "1".to_string()
         )));
+    }
+
+    #[test]
+    fn chat_and_polish_have_no_research_or_web() {
+        let (w, d, h) = (Path::new("/w"), Path::new("/d"), Path::new("/h"));
+        let s = spec(w, d, h, false);
+        let a = claude_task_args(&s, Path::new("/a/mcp.json"), Kind::Chat);
+        let j = a.join(" ");
+        assert!(j.contains("mcp__pes__answer_chat") && j.contains("mcp__pes__get_chat_file"));
+        assert!(
+            !j.contains("mcp__pes_local")
+                && !j.contains("WebSearch")
+                && !j.contains("WebFetch")
+                && !j.contains("Bash")
+        );
+        assert!(
+            a.contains(&"--restricted".to_string())
+                && a.contains(&"--strict-mcp-config".to_string())
+        );
+        assert!(j.contains("--model sonnet"), "고르지 않으면 sonnet");
+        let p = claude_task_args(&s, Path::new("/a/mcp.json"), Kind::Polish).join(" ");
+        assert!(
+            p.contains("mcp__pes__submit_polish")
+                && !p.contains("mcp__pes__answer_chat")
+                && !p.contains("update_item")
+        );
+        let m = claude_task_mcp("https://pes.example", "k");
+        assert!(m.pointer("/mcpServers/pes_local").is_none());
+        let c = codex_task_args(&s).join(" ");
+        assert!(
+            c.contains("web_search=\"disabled\"")
+                && c.contains("network={enabled=false}")
+                && !c.contains("pes_local")
+        );
+        assert!(c.contains("\"/h\"=\"deny\""));
+        let o = opencode_task_config(&s, Map::new());
+        for k in ["webfetch", "websearch", "edit", "task"] {
+            assert_eq!(
+                o.pointer(&format!("/permission/{k}")),
+                Some(&json!("deny")),
+                "{k}"
+            );
+        }
+        assert_eq!(o.pointer("/permission/bash/*"), Some(&json!("deny")));
+        assert!(o.pointer("/mcp/pes_local").is_none());
     }
 
     #[test]

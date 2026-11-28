@@ -1,34 +1,27 @@
 //! 라운드 한 바퀴 — pending_work 로 일을 보고, 맡을 AI 별로 묶어, 판을 확인한 뒤 막는 인자로 띄우고, 끝나면 알린다.
 use crate::engine::{self, Engine, Spec};
-use crate::local::{Local, Opened, Run};
+use crate::local::{Local, Opened, RelayRun, Run};
 use crate::log::{Event, line};
 use crate::paths::{Paths, write_private};
 use crate::pes::Pes;
+use crate::relay::Relay;
 use crate::runner::{self, Job, Limits, Outcome};
+use crate::vault::Vault;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-/// 라운드 일 갈래(pending_work). chats · polish · rag 는 티켓 23 에서 옮긴다
+/// 라운드 일 갈래(pending_work). chats · polish 는 task.rs. rag(내 자료 다듬기)는 옮기지 않았다(티켓 23 보고)
 pub const KINDS: [&str; 4] = ["start", "new", "open", "review"];
-/// AI 프로세스에 넘기지 않는 이 컴퓨터의 조사 도구 키 — 조사 CLI 는 브리지가 돌린다
-const LOCAL_KEY_ENV: [&str; 9] = [
-    "LAW_OC",
-    "KOREAN_LAW_API_KEY",
-    "KOSIS_API_KEY",
-    "KOSIS_API_KEYS",
-    "SGIS_CONSUMER_KEY",
-    "SGIS_CONSUMER_SECRET",
-    "SGIS_API_KEYS",
-    "VWORLD_API_KEYS",
-    "VWORLD_DOMAIN",
-];
 
+/// 계정 하나의 일꾼 — PES 연결 · pes_local · 경로 · 한도 · 키 금고 · 로컬 중계(여러 계정이 함께 씀)
 pub struct Bridge {
     pub pes: Arc<Pes>,
     pub local: Arc<Local>,
-    pub paths: Paths,
+    pub paths: Arc<Paths>,
     pub limits: Limits,
+    pub vault: Vault,
+    pub relay: Arc<Relay>,
 }
 
 pub struct Group {
@@ -239,7 +232,7 @@ fn read_json(p: &std::path::Path) -> Option<Value> {
 }
 
 /// 고르지 않았을 때의 모델 — Claude: ~/.claude/settings.json 의 model · Codex: ~/.codex/config.toml 의 model(--restricted · --ignore-user-config 라 직접 넘긴다)
-fn default_model(engine: Engine, home: &std::path::Path) -> Option<String> {
+pub fn default_model(engine: Engine, home: &std::path::Path) -> Option<String> {
     match engine {
         Engine::Claude => read_json(&home.join(".claude").join("settings.json"))
             .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string)),
@@ -280,8 +273,31 @@ async fn run_group(b: &Bridge, g: &Group, why: &str) -> Result<()> {
         refuse(b, g, &slugs, &sup.why, &sup.version).await;
         return Ok(());
     }
+    // 키 중계: PES 에 등록한 키를 받으면 이 실행의 중계를 연다(받지 못하면 이 컴퓨터 CLI 의 키로 — 티켓 22 동작)
+    let relay = match b.vault.keys(&b.pes).await {
+        Some(tools) => {
+            let o = b.relay.open(&tools);
+            line(&format!(
+                "[{}] 조사 도구 키(PES 등록): {}",
+                b.pes.account.id,
+                ["kosis", "sgis", "vworld", "law"]
+                    .iter()
+                    .map(|t| format!("{t} {}", o.counts.get(t).copied().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+            Some(o)
+        }
+        None => None,
+    };
+    let relay_token = relay.as_ref().map(|o| o.token.to_string());
+    let relay_run = relay.map(|o| RelayRun { env: o.env });
+    let _relay_guard = RelayGuard {
+        b,
+        token: relay_token,
+    };
     // clone: 맡은 프로젝트 목록은 pes_local 실행(도구가 slug 를 검사)과 여기(신호 · 로그) 두 곳이 쓴다
-    let opened = match b.local.open(slugs.clone(), g.engine.id()) {
+    let opened = match b.local.open(slugs.clone(), g.engine.id(), relay_run) {
         Ok(o) => o,
         Err(e) => {
             let why = format!("받은 원문 폴더를 만들지 못해 라운드를 띄우지 못했어요: {e:#}");
@@ -315,6 +331,30 @@ async fn run_group(b: &Bridge, g: &Group, why: &str) -> Result<()> {
     let run = guard.finish();
     finish(b, g, &slugs, &sup.version, run, outcome).await;
     Ok(())
+}
+
+/// 키 중계 실행을 닫는 가드 — 닫으면 그 토큰은 죽고, 키별 호출 수를 로그에 남기고 PES 에 올린다
+struct RelayGuard<'a> {
+    b: &'a Bridge,
+    token: Option<String>,
+}
+
+impl Drop for RelayGuard<'_> {
+    fn drop(&mut self) {
+        let Some(t) = self.token.take() else { return };
+        let usage = self.b.relay.close(&t);
+        if usage.is_empty() {
+            return;
+        }
+        line(&format!(
+            "[{}] 조사 도구 사용(PES 키): {}",
+            self.b.pes.account.id,
+            Value::Object(usage.to_owned())
+        ));
+        // clone: Arc — 사용량 올리기는 따로 도는 작업이 한다(가드가 사라진 뒤에도)
+        let pes = Arc::clone(&self.b.pes);
+        tokio::spawn(async move { crate::vault::report(&pes, &usage).await });
+    }
 }
 
 /// 실행 토큰 · 받은 원문 폴더를 닫는 가드 — 중간에 오류로 빠져나가도 닫힌다
@@ -493,9 +533,10 @@ async fn launch(b: &Bridge, g: &Group, why: &str, l: &Launch<'_>) -> Result<Outc
                             "blocked": { "web_fetch": true, "shell_network": !windows, "shell_rule": "jq · grep · cat 만", "read_deny": deny.len(), "web_search": "켬(단서용)", "research": "pes_local 도구로만" } }),
         }).await;
     }
-    let remove: Vec<&str> = LOCAL_KEY_ENV.to_vec();
+    let remove: Vec<&str> = crate::cli::LOCAL_KEY_ENV.to_vec();
     let job = Job {
         engine: g.engine,
+        kind: crate::engine::Kind::Round,
         bin: l.bin,
         args: &args,
         env: &env,

@@ -15,5 +15,5 @@
 
 ## 시험
 
-- `cargo test` 는 실제 실행 파일을 띄운다. 가짜 PES(`bridge/tests/round.rs`)와 가짜 AI(`bridge/tests/fake/fake-ai.mjs`, Node)로 라운드 한 바퀴를 돈다.
+- `cargo test` 는 실제 실행 파일을 띄운다. 가짜 PES(`bridge/tests/round.rs`)와 가짜 AI(`bridge/tests/fake/fake-ai.mjs`, Node) · 가짜 조사 도구(`bridge/tests/fake/bin`, curl)로 라운드 · 채팅 · 다듬기 · 여러 계정 · 키 중계를 시험한다.
 - 실제 AI · 기관 API 는 부르지 않는다. 실제 AI 로 시험하려면 사용자 승인을 받는다.

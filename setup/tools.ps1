@@ -6,7 +6,7 @@
 #   kordoc      chrisryugj/kordoc   npm 패키지 kordoc
 #   ego-browser ego lite 앱 — Windows 는 설치 스크립트가 없어 내려받기 페이지(https://lite.ego.app/)를 연다
 # 사용(PowerShell):
-#   powershell -ExecutionPolicy Bypass -File tools.ps1 install   빠진 도구만 설치(묻지 않음 — worker 가 켜질 때 부른다)
+#   powershell -ExecutionPolicy Bypass -File tools.ps1 install   빠진 도구만 설치(묻지 않음 — 설치 스크립트가 부른다)
 #   powershell -ExecutionPolicy Bypass -File tools.ps1 keys      API 키를 단계별로 물어 각 도구에 등록하고 확인한다
 #   powershell -ExecutionPolicy Bypass -File tools.ps1 ego       ego lite 가 없으면 내려받기 페이지를 연다
 #   powershell -ExecutionPolicy Bypass -File tools.ps1 check     줄마다 "<OK|MISSING|KEY> <이름> <설명>"

@@ -54,6 +54,48 @@ impl Pes {
         self.account.key(&self.http, &self.base).await
     }
 
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// 기기 키로 글에 서명(base64 r‖s)
+    pub fn sign(&self, msg: &str) -> String {
+        self.device.sign(msg)
+    }
+
+    /// 기기 키를 묶은 연결로 몸통을 그대로 보낸다 → (HTTP 상태, JSON). 몸통 서명은 부른 쪽이 한다(/mcp/tool-keys · /mcp/tool-usage)
+    pub async fn post_bound(&self, path: &str, body: &Value) -> Result<(u16, Value)> {
+        let key = self.key().await?;
+        self.bind(&key).await?;
+        let r = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&key)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("PES 에 닿지 않아요({path})"))?;
+        let status = r.status().as_u16();
+        Ok((status, r.json().await.unwrap_or(Value::Null)))
+    }
+
+    /// GET /mcp/me 의 HTTP 상태만(0 = 닿지 않음) — 알림에 붙지 못했을 때 키가 죽었는지 본다
+    pub async fn me_status(&self) -> u16 {
+        let Ok(key) = self.key().await else {
+            return 401;
+        };
+        match self
+            .http
+            .get(format!("{}/mcp/me", self.base))
+            .bearer_auth(&key)
+            .send()
+            .await
+        {
+            Ok(r) => r.status().as_u16(),
+            Err(_) => 0,
+        }
+    }
+
     async fn rpc(&self, key: &str, method: &str, params: Value) -> Result<Value> {
         let id = self.rpc_id.fetch_add(1, Ordering::Relaxed);
         let r = self

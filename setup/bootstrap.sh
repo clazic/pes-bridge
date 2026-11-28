@@ -5,7 +5,7 @@
 #   Claude Code CLI   없으면 공식 설치기(claude.ai/install.sh)로 받는다. 처음 한 번 로그인은 사람이 해야 한다.
 #   Codex · OpenCode  없으면 npm 으로 ~/.pes/runtime 에 받는다(@openai/codex · opencode-ai). 로그인은 사람이(codex login · opencode auth login).
 # 이미 있는 것은 그대로 쓴다. 출력: 줄마다 "<OK|INSTALLED|FAIL|USER> <이름> <설명>", 마지막 줄 "PATH <worker 가 쓸 PATH>".
-# 사용: sh worker/bootstrap.sh
+# 사용: sh setup/bootstrap.sh
 set -u
 RT="$HOME/.pes/runtime"; BIN="$RT/bin"
 mkdir -p "$BIN"

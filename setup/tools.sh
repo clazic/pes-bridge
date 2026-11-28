@@ -8,7 +8,7 @@
 #   kordoc      chrisryugj/kordoc   npm 패키지 kordoc(그 저장소가 배포) → HWP · HWPX · PDF · 오피스 → Markdown
 #   ego-browser ego lite 앱(lite.ego.app) — macOS 는 공식 DMG 를 받아 설치, Windows 는 설치 파일을 직접 받아야 한다
 # 사용:
-#   sh tools.sh install   빠진 도구만 설치(묻지 않음 — worker 가 켜질 때 부른다)
+#   sh tools.sh install   빠진 도구만 설치(묻지 않음 — 설치 스크립트가 부른다)
 #   sh tools.sh keys      API 키를 단계별로 물어 각 도구에 등록하고 확인한다(터미널에서)
 #   sh tools.sh ego       ego lite 가 없으면 설치하고 앱을 연다(첫 실행 안내는 사람이 끝낸다 — 터미널에서)
 #   sh tools.sh check     줄마다 "<OK|MISSING|KEY> <이름> <설명>"
