@@ -52,6 +52,22 @@ const WRONG_HTML: &str = "<meta charset=\"utf-8\"><p style=\"font:16px sans-seri
 
 const DONE_HTML: &str = "<meta charset=\"utf-8\"><p style=\"font:16px sans-serif;margin:40px\">PES 브리지를 연결했어요. 이 창은 닫아도 돼요.</p>";
 
+/// 답을 다 쓴 뒤 닫기 — 보내기 쪽을 닫고(FIN) 받는 쪽이 닫을 때까지(최대 2초) 기다린 뒤 놓는다.
+/// 답을 쓰자마자 놓으면 Windows 는 가끔(수백 번에 한 번) 연결을 RST(os error 10054)로 끊어 브라우저가 답을 받지 못한다(win-d-0001 진단)
+async fn close_gently(s: &mut tokio::net::TcpStream) {
+    let _ = s.flush().await;
+    let _ = s.shutdown().await;
+    let mut sink = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(n) = s.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 /// 127.0.0.1:<port> 에서 이 로그인의 /callback(state 가 맞는 것)을 받는다 → (code, error)
 /// state 가 틀린 요청(다른 탭 · 낡은 주소 · 이 컴퓨터의 다른 프로그램)은 400 으로 돌려보내고 계속 기다린다
 async fn wait_callback(listener: tokio::net::TcpListener, state: &str) -> Result<(String, String)> {
@@ -91,6 +107,7 @@ async fn wait_callback(listener: tokio::net::TcpListener, state: &str) -> Result
                     b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                 )
                 .await;
+            close_gently(&mut s).await;
             continue;
         }
         if query_get(q, "state").as_deref() != Some(state) {
@@ -101,6 +118,7 @@ async fn wait_callback(listener: tokio::net::TcpListener, state: &str) -> Result
             );
             let _ = s.write_all(resp.as_bytes()).await;
             let _ = s.write_all(body).await;
+            close_gently(&mut s).await;
             line(
                 "이 로그인 창의 것이 아닌 요청(state 다름)을 받아 무시했어요 — 「허용」을 계속 기다려요",
             );
@@ -113,6 +131,7 @@ async fn wait_callback(listener: tokio::net::TcpListener, state: &str) -> Result
         );
         let _ = s.write_all(resp.as_bytes()).await;
         let _ = s.write_all(body).await;
+        close_gently(&mut s).await;
         return Ok((
             query_get(q, "code").unwrap_or_default(),
             query_get(q, "error_description")
