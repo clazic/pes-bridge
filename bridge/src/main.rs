@@ -136,7 +136,8 @@ async fn real_main() -> Result<ExitCode> {
             None => line("설치 폴더를 찾지 못해 제어 창구를 열지 않았어요"),
         }
         ctrl.set_accounts(1);
-        // 「준비됨」은 PES 컴퓨터 확인을 통과한 뒤에 알린다(아래) — 켜지기만 한 판을 업데이터가 건강하다고 보지 않게
+        // 「준비됨」은 PES 컴퓨터 확인을 통과하고 알림에 붙은 뒤에 알린다(live.rs) — 켜지기만 한 판을 업데이터가 건강하다고 보지 않게.
+        // 그 전에는 왜 준비되지 못했는지(blocked · offline) 알린다 — 업데이터가 판 탓인지 PES 탓인지 가린다
     }
     let machine = device::machine_id(&paths.conf).await;
     let engines: Vec<&str> = [
@@ -157,24 +158,33 @@ async fn real_main() -> Result<ExitCode> {
         limits: runner::Limits::from_env(),
     };
 
-    // 이 컴퓨터로 PES 를 써도 되나 — --once 도 이 확인을 거친다. 안 되면 10분마다 다시 묻는다(--once 는 끝낸다)
+    // 이 컴퓨터로 PES 를 써도 되나 — --once 도 이 확인을 거친다. 막혔으면 10분마다, PES 에 닿지 않으면 5초부터 늘려 가며(10분까지) 다시 묻는다(--once 는 끝낸다)
+    let mut retry: u32 = 0;
     loop {
-        match b.pes.computer(&info).await {
-            Ok((true, _, _)) => {
-                ctrl.set_state(pes_update_core::control::RunState::Ready);
-                break;
+        let wait = match b.pes.computer(&info).await {
+            Ok((true, _, _)) => break,
+            Ok((false, why, _)) => {
+                ctrl.set_state(pes_update_core::control::RunState::Blocked);
+                line(&format!(
+                    "이 컴퓨터는 지금 PES 를 쓸 수 없어요 — {why} (10분마다 다시 확인해요)"
+                ));
+                Duration::from_secs(600)
             }
-            Ok((false, why, _)) => line(&format!(
-                "이 컴퓨터는 지금 PES 를 쓸 수 없어요 — {why} (10분마다 다시 확인해요)"
-            )),
-            Err(e) => line(&format!("컴퓨터 확인 오류 — {e:#} (10분 뒤 다시)")),
-        }
+            Err(e) => {
+                // 교체 순간 PES 가 잠깐 끊긴 것이면 곧 다시 붙게 — 10분을 기다리지 않는다
+                ctrl.set_state(pes_update_core::control::RunState::Offline);
+                let w = Duration::from_secs(600.min(5u64 << retry.min(7)));
+                retry += 1;
+                line(&format!("컴퓨터 확인 오류 — {e:#} ({}초 뒤 다시)", w.as_secs()));
+                w
+            }
+        };
         if once {
             return Ok(ExitCode::from(2));
         }
         // 기다리는 동안에도 업데이터가 끝내라고 하면 끝낸다(새 판이 다시 묻는다)
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(600)) => {}
+            () = tokio::time::sleep(wait) => {}
             () = ctrl.exit_requested() => {
                 line("업데이터가 끝내라고 해서 끝내요(새 판으로 바꾸는 중)");
                 return Ok(ExitCode::SUCCESS);

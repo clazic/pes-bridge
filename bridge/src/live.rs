@@ -2,7 +2,7 @@
 //! 시간마다 돌지 않는다. 붙을 때 한 번 밀린 일을 확인한다.
 use crate::log::line;
 use crate::pes::Pes;
-use pes_update_core::control::Control;
+use pes_update_core::control::{Control, RunState};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -34,8 +34,10 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<String>, ctrl: &Control) -> 
         .await
         .context("PES 알림에 붙지 못했어요")?;
     line(&format!("[{}] PES 알림에 붙었어요", pes.account.id));
-    // 업데이터 건강 확인의 「알림 연결」 — 끊기면 run 이 false 로 되돌린다
+    // 업데이터 건강 확인의 「알림 연결」 — 끊기면 run 이 false 로 되돌린다.
+    // 「준비됨」은 컴퓨터 확인(main.rs)을 통과하고 여기서 처음 붙었을 때 — 한 번 준비되면 끊겨도 준비됨으로 둔다(잠깐 끊김을 고장으로 보지 않게)
     ctrl.set_live(true);
+    ctrl.set_state(RunState::Ready);
     let _ = tx.send("붙음 · 밀린 일 확인".to_string()).await;
     let (mut w, mut r) = ws.split();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -56,6 +58,9 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<String>, ctrl: &Control) -> 
                     let code = f.as_ref().map(|x| u16::from(x.code)).unwrap_or(0);
                     let reason = f.as_ref().map(|x| x.reason.as_str().to_string()).unwrap_or_default();
                     if code == 4003 {
+                        if ctrl.state() != RunState::Ready {
+                            ctrl.set_state(RunState::Blocked);
+                        }
                         line(&format!("[{}] PES 관리자가 이 컴퓨터를 막아 연결이 끊겼어요 {reason} — 10분 뒤 다시 확인해요", pes.account.id));
                         return Ok(Duration::from_secs(600));
                     }
@@ -85,6 +90,10 @@ pub async fn run(pes: &Pes, machine: &str, tx: Sender<String>, ctrl: &Control) {
                 w
             }
             Err(e) => {
+                // 아직 준비되기 전이면 「PES 에 닿지 않음」을 알린다(업데이터가 판 탓으로 보지 않게)
+                if ctrl.state() != RunState::Ready {
+                    ctrl.set_state(RunState::Offline);
+                }
                 let w = Duration::from_secs(60.min(1u64 << retry.min(6)));
                 retry += 1;
                 line(&format!(

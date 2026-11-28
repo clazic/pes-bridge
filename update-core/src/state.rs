@@ -54,7 +54,7 @@ pub struct UpdateState {
     pub old_pid: Option<u32>,
     /// 교체 전 알림(/mcp/live)에 붙은 계정이 있었나
     pub prev_live: bool,
-    /// 교체 전 브리지가 「준비됨」이었나 — 아니었으면(PES 가 컴퓨터를 막음 등) 새 판에도 준비됨을 요구하지 않는다
+    /// 교체 전 브리지가 「준비됨」이었나 — 아니었으면(PES 가 컴퓨터를 막음 등) 되돌린 옛 판 확인에서 준비됨을 요구하지 않는다(새 판의 준비됨 확인은 건너뛰지 않는다)
     #[serde(default = "yes")]
     pub prev_ready: bool,
     /// 바빠서 기다리기 시작한 때

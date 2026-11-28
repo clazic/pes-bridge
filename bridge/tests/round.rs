@@ -37,6 +37,10 @@ struct Fake {
     bad_sig: u32,
     /// /mcp/computer 가 「이 컴퓨터는 안 됨」으로 답한다
     deny_computer: bool,
+    /// /mcp/computer 가 500(PES 고장 · 끊김 흉내)
+    computer_down: bool,
+    /// /mcp/live 가 503(알림에 붙지 못함)
+    live_down: bool,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -193,6 +197,10 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
             json!({ "id": 7, "email": "t22@example.com", "engine": lock(&st).engine }),
         ),
         "/mcp/computer" => {
+            if lock(&st).computer_down {
+                lock(&st).paths.push("/mcp/computer".to_string());
+                return jr(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "시험: PES 고장" }));
+            }
             let allowed = !lock(&st).deny_computer;
             jr(
                 StatusCode::OK,
@@ -265,6 +273,9 @@ async fn live(State(st): State<St>, h: HeaderMap, ws: WebSocketUpgrade) -> Respo
         return StatusCode::UNAUTHORIZED.into_response();
     }
     lock(&st).paths.push("/mcp/live".to_string());
+    if lock(&st).live_down {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     ws.on_upgrade(|mut s: WebSocket| async move {
         let _ = s
             .send(Message::Text(
@@ -855,6 +866,58 @@ async fn control_ready_only_after_pes() -> R<()> {
     }
     let _ = child2.kill().await;
     assert!(ok.is_some(), "허용된 컴퓨터인데 준비됨 · 알림 붙음이 아님: {:?}", control_health(e2.home.path()).await);
+    Ok(())
+}
+
+/// 컴퓨터 확인을 마친 뒤 제어 창구 상태를 잠깐 지켜본다(마지막으로 본 것)
+async fn state_after_check(e: &Env, want: &str, secs: u64) -> Option<pes_update_core::control::Health> {
+    let t = Instant::now();
+    let mut last = None;
+    while t.elapsed() < Duration::from_secs(secs) {
+        if lock(&e.st).paths.iter().any(|p| p == "/mcp/computer")
+            && let Some(h) = control_health(e.home.path()).await
+        {
+            let hit = h.state == want;
+            last = Some(h);
+            if hit {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    last
+}
+
+/// (재검수 2) 「준비됨」은 컴퓨터 확인과 알림 연결을 모두 마친 뒤. 그 전에는 왜 준비되지 못했는지 알린다 —
+/// PES 가 막음 = blocked, PES 에 닿지 않음(컴퓨터 확인 오류 · 알림 붙기 실패) = offline. 업데이터가 판 탓인지 가린다
+#[tokio::test(flavor = "multi_thread")]
+async fn control_state_tells_why_not_ready() -> R<()> {
+    // 컴퓨터는 허용인데 알림에 붙지 못함 → 준비됨 아님(offline), 붙으면 준비됨
+    let e = fake_pes("claude-code", false).await?;
+    lock(&e.st).live_down = true;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let h = state_after_check(&e, "offline", 10).await;
+    assert_eq!(h.as_ref().map(|h| h.state.as_str()), Some("offline"), "알림에 못 붙었는데: {h:?}");
+    lock(&e.st).live_down = false;
+    let h2 = state_after_check(&e, "ready", 20).await;
+    let _ = child.kill().await;
+    assert!(h2.as_ref().is_some_and(|h| h.state == "ready" && h.live_connected), "알림에 붙은 뒤 준비됨 아님: {h2:?}");
+
+    // PES 가 막음 → blocked
+    let e2 = fake_pes("claude-code", false).await?;
+    lock(&e2.st).deny_computer = true;
+    let mut c2 = spawn_bridge(&e2, "claude-code", false, false)?;
+    let h3 = state_after_check(&e2, "blocked", 10).await;
+    let _ = c2.kill().await;
+    assert_eq!(h3.as_ref().map(|h| h.state.as_str()), Some("blocked"), "막힌 컴퓨터: {h3:?}");
+
+    // 컴퓨터 확인이 오류(PES 고장 · 끊김) → offline
+    let e3 = fake_pes("claude-code", false).await?;
+    lock(&e3.st).computer_down = true;
+    let mut c3 = spawn_bridge(&e3, "claude-code", false, false)?;
+    let h4 = state_after_check(&e3, "offline", 10).await;
+    let _ = c3.kill().await;
+    assert_eq!(h4.as_ref().map(|h| h.state.as_str()), Some("offline"), "PES 고장: {h4:?}");
     Ok(())
 }
 

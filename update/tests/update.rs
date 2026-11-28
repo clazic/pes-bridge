@@ -45,8 +45,8 @@ mod t {
             }
             // offline: PES 에 닿지 않아 준비되지 않은 판(교체 순간 PES 가 끊김 흉내) — fake-pes-up 파일이 생기면 준비됨
             let pes_up = l.root.join("fake-pes-up");
-            if mode == "offline" {
-                ctrl.set_state(RunState::Offline);
+            if mode == "offline" || mode == "blocked" {
+                ctrl.set_state(if mode == "offline" { RunState::Offline } else { RunState::Blocked });
                 // clone: Arc — PES 돌아옴 감시 작업이 같은 제어 상태를 쓴다
                 let c3 = Arc::clone(&ctrl);
                 tokio::spawn(async move {
@@ -303,7 +303,7 @@ mod t {
             });
             let until = Instant::now() + Duration::from_secs(10);
             while Instant::now() < until {
-                if health(&l).await.is_some_and(|h| h.state == "ready" || h.state == "starting") {
+                if health(&l).await.is_some_and(|h| matches!(h.state.as_str(), "ready" | "starting" | "blocked" | "offline")) {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -908,16 +908,26 @@ mod t {
         Ok(())
     }
 
-    /// 6. 교체 전 브리지도 「준비됨」이 아니었으면(PES 가 컴퓨터를 막음 등) 새 판에 준비됨을 요구하지 않는다 — 켜져 살아 있으면 된다
+    /// 6 · 재검수 2. 교체 전 브리지가 「준비됨」이 아니었어도(PES 가 컴퓨터를 막음) 준비됨 확인을 건너뛰지 않는다 —
+    /// 새 판도 막혀 있으면 판 탓이 아니므로 bad 로 적지 않고 기다리고(computer_blocked), 풀려 준비되면 그때 done
     async fn u22_old_was_not_ready(k: &Keys) -> Result<()> {
-        let e = Env::new(k, "notready").await?;
-        e.publish(k, "0.2.0", "notready", Pub::default())?;
-        let (code, err) = e.check().await?;
-        ensure(code == 0, &format!("{code} {err}"))?;
+        let e = Env::new(k, "blocked").await?;
+        e.publish(k, "0.2.0", "blocked", Pub::default())?;
+        let (code, err) = e.check_pes_up().await?;
+        ensure(code == 2 && err.contains("computer_blocked"), &format!("막힌 채로 준비됨 확인을 건너뜀: {code} {err}"))?;
+        ensure(e.state()?["phase"] == "health_wait", &format!("phase {}", e.state()?["phase"]))?;
         ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
         ensure(e.bad().get("0.2.0").is_none(), &format!("bad-versions: {}", e.bad()))?;
+        std::fs::write(e.home.join("fake-pes-up"), b"1")?;
+        let (code1, err1) = e.check_pes_up().await?;
+        ensure(code1 == 0 && e.state()?["phase"] == "done", &format!("풀린 뒤 done 아님: {code1} {err1}"))?;
+        // 막힌 컴퓨터에서 준비됨도 막힘도 알리지 않는 판(starting 그대로)은 판 탓
+        let e1 = Env::new(k, "blocked").await?;
+        e1.publish(k, "0.2.0", "notready", Pub::default())?;
+        let (code3, err3) = e1.check_pes_up().await?;
+        ensure(code3 == 1 && err3.contains("not_ready"), &format!("준비되지 않는 판을 받아 줌: {code3} {err3}"))?;
         // 그래도 바로 죽는 판은 되돌린다
-        let e2 = Env::new(k, "notready").await?;
+        let e2 = Env::new(k, "blocked").await?;
         e2.publish(k, "0.2.0", "die", Pub::default())?;
         let (code2, err2) = e2.check().await?;
         ensure(code2 == 1 && e2.bin_version().await? == "rust-0.1.0", &format!("죽는 판을 받아 줌: {code2} {err2}"))?;

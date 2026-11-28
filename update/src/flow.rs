@@ -541,7 +541,7 @@ fn installed_while_off(r: &mut Run<'_>, msha: &str) -> Outcome {
 /// 7. 건강 확인 → 성공이면 done, 아니면 되돌리기
 async fn finish(r: &mut Run<'_>, msha: &str) -> Outcome {
     let to = r.st.to.as_deref().unwrap_or_default().to_string();
-    match health_check(r, &to, r.st.old_pid, r.st.prev_live, r.st.prev_ready).await {
+    match health_check(r, &to, r.st.old_pid, r.st.prev_live).await {
         Err(Hold::Wait(reason, d)) => {
             // 판 탓이 아니다 — bad 로 적지 않고 되돌리지도 않는다. 새 판은 그대로 두고 다음 실행(정리 단계)이 마저 확인한다
             r.st.health_waits = r.st.health_waits.saturating_add(1);
@@ -587,8 +587,9 @@ impl From<Fail> for Hold {
 const OFFLINE_WAITS: u32 = 3;
 
 /// 준비(ready 안에 새 pid · 판 · ready) → 안정(stable 동안 같은 pid 로 ready) → 연결(전에 붙어 있었으면 새 판도).
-/// 교체 전 판도 준비됨이 아니었으면(prev_ready=false — PES 가 컴퓨터를 막음 등) 준비됨 대신 「새 pid · 판이 맞고 살아 있음」만 본다.
-async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bool, prev_ready: bool) -> Result<String, Hold> {
+/// 교체 전 판이 준비됨이 아니었어도(prev_ready=false) 준비됨 확인을 건너뛰지 않는다(재검수 2). 준비되지 못한 까닭이
+/// PES 막음(blocked) · PES 끊김(업데이터가 닿지 않음, 새 판 offline — 3번까지)이면 Hold::Wait, 그 밖은 판 탓(Hold::Fail).
+async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bool) -> Result<String, Hold> {
     let cfg = r.cfg;
     let l = &cfg.layout;
     let want = version::parse(to);
@@ -606,7 +607,7 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
             if version::parse(&h.version) != want {
                 return Err(Fail::new(Reason::WrongVersion, format!("새 프로세스의 판이 「{}」 — {to} 가 아니에요", h.version)).into());
             }
-            if h.state == "ready" || !prev_ready {
+            if last == RunState::Ready {
                 break h.pid;
             }
         }
@@ -615,7 +616,10 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
             if !seen_new {
                 return Err(Fail::new(Reason::NotReady, format!("새 판이 제어 창구를 열지 않았어요(켜지지 않았거나 바로 죽음) — {secs}초")).into());
             }
-            // 새 판은 켜져 판도 맞는데 준비되지 못했다. 교체 순간 PES 가 끊겼으면 판 탓이 아니다(재검수 1)
+            // 새 판은 켜져 판도 맞는데 준비되지 못했다. PES 가 막았거나 교체 순간 PES 가 끊겼으면 판 탓이 아니다(재검수 1 · 2)
+            if last == RunState::Blocked {
+                return Err(Hold::Wait(Reason::ComputerBlocked, format!("새 판이 {secs}초 안에 준비되지 못했어요 — PES 가 이 컴퓨터를 막고 있어 판 탓으로 보지 않고 다음에 다시 확인해요")));
+            }
             if !pes_reachable(&r.cfg.pes_base).await {
                 return Err(Hold::Wait(Reason::PesUnreachable, format!("새 판이 {secs}초 안에 준비되지 못했는데 PES 에 닿지 않아요 — 판 탓으로 보지 않고 다음에 다시 확인해요")));
             }
@@ -634,16 +638,13 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
             _ => None,
         };
         match h {
-            Some(h) if h.pid == pid && (h.state == "ready" || !prev_ready) => live_seen |= h.live_connected,
+            Some(h) if h.pid == pid && h.run_state() == RunState::Ready => live_seen |= h.live_connected,
             Some(h) if h.pid == pid => {
                 return Err(Fail::new(Reason::NotReady, format!("안정 확인 중 상태가 「{}」 로 바뀌었어요", h.state)).into());
             }
             _ => return Err(Fail::new(Reason::Crashed, "안정 확인 중 새 판이 죽었어요").into()),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    if !prev_ready {
-        return Ok(" (교체 전 판도 「준비됨」이 아니어서 켜져 살아 있는지만 확인했어요)".to_string());
     }
     if prev_live && !live_seen {
         if pes_reachable(&r.cfg.pes_base).await {

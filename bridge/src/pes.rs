@@ -155,6 +155,10 @@ impl Pes {
         if status == 404 {
             return Ok((true, String::new(), machine));
         }
+        if status >= 500 {
+            // PES 고장 · 끊김(Cloudflare 5xx 등) — 「막힘」이 아니다. 오류로 돌려 곧 다시 묻게
+            bail!("PES 가 답하지 못했어요(HTTP {status}, /mcp/computer)");
+        }
         let j: Value = r.json().await.unwrap_or(Value::Null);
         if status == 401 {
             bail!("PES 가 이 연결을 받지 않아요(401) — 다시 붙여야 해요");
