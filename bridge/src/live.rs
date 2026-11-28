@@ -169,10 +169,11 @@ pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>, 
             }
             Err(e) => e,
         };
-        // 아직 준비되기 전이면 「PES 에 닿지 않음」을 알린다(업데이터가 판 탓으로 보지 않게). 준비된 뒤면 Ready 가 무시한다
-        ready.not_ready(&pes.account.id, RunState::Offline);
+        // 아직 준비되기 전이면 왜 붙지 못했는지 알린다(업데이터가 판 탓인지 가린다). 준비된 뒤면 Ready 가 무시한다
         let err = match err.downcast::<Required>() {
             Ok(r) => {
+                // 판이 낮다 — 막힘이 아니라 outdated(업데이터가 더 새 판을 찾는다)
+                ready.not_ready(&pes.account.id, RunState::Outdated);
                 updater.report(pes, &r).await;
                 retry = 0;
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -197,10 +198,13 @@ pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>, 
                     _ => false,
                 };
                 if again {
+                    ready.not_ready(&pes.account.id, RunState::Offline);
                     refreshed = true;
                     retry = 0;
                     Duration::from_secs(1)
                 } else {
+                    // 일할 수 없는 키 — 판 탓이 아니다(unlinked)
+                    ready.not_ready(&pes.account.id, RunState::Unlinked);
                     if !dead {
                         line(&format!(
                             "[{}] PES 가 이 연결을 받지 않아요(401) — 다른 곳에서 새로 「허용」했거나 연결이 취소됐어요. 이 계정은 다시 붙여야 해요: pes-bridge --remove {} 뒤 --add. 10분마다 다시 확인해요. ({err:#})",
@@ -214,6 +218,9 @@ pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>, 
                 }
             }
             MeStatus::Ok | MeStatus::Unreachable(_) => {
+                ready.not_ready(&pes.account.id, RunState::Offline);
+                // 401 이 아닌 실패를 지났다 — 다음 401 은 새 일이니 다시 한 번 갱신해 볼 수 있다(재검수 3 · 5)
+                refreshed = false;
                 let w = Duration::from_secs(60.min(1u64 << retry.min(6)));
                 retry += 1;
                 line(&format!(
@@ -307,6 +314,75 @@ mod dead_key {
         let ready = Ready::new(pes_update_core::control::Control::new("t"));
         let _ = tokio::time::timeout(Duration::from_secs(3), run(&pes, "m", &up, tx, &ready)).await;
         Ok(n.load(Ordering::SeqCst))
+    }
+
+    /// (브리지 재검수 3 · 5) 401 로 갱신한 뒤 PES 가 잠깐 답하지 못했다(/mcp/me 503) — 그다음 401 은 새 일이다.
+    /// 앞의 갱신 표시가 남아 있으면 갱신해 보지도 않고 죽은 키로 본다(예전). 닿지 않음을 지나면 한 번 더 갱신해 본다
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreachable_between_401s_allows_another_refresh() -> anyhow::Result<()> {
+        let n = Arc::new(AtomicUsize::new(0));
+        let me = Arc::new(AtomicUsize::new(0));
+        // clone: Arc — 서버 작업과 시험이 같은 셈을 본다
+        let (n2, me2) = (Arc::clone(&n), Arc::clone(&me));
+        let app = axum::Router::new()
+            .route(
+                "/oauth/token",
+                axum::routing::post(move || {
+                    let n = Arc::clone(&n2);
+                    async move {
+                        let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({ "access_token": format!("acc-{k}"), "refresh_token": format!("ref-{k}"), "expires_in": 604800 }))
+                    }
+                }),
+            )
+            .route(
+                "/mcp/me",
+                axum::routing::get(move || {
+                    let me = Arc::clone(&me2);
+                    async move {
+                        // 두 번째 물음만 503(PES 가 잠깐 답하지 못함), 나머지는 401
+                        if me.fetch_add(1, Ordering::SeqCst) == 1 {
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            axum::http::StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }),
+            )
+            .fallback(|| async { axum::http::StatusCode::UNAUTHORIZED });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", l.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        let d = tempfile::tempdir()?;
+        let dir = d.path().join("a1");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("token.json"),
+            json!({ "client_id": "cid", "access": "acc-0", "refresh": "ref-0", "exp": crate::time::now_ms() + 3 * 86_400_000 })
+                .to_string(),
+        )?;
+        let pes = Pes::new(
+            base,
+            Account {
+                id: "a1".to_string(),
+                dir,
+            },
+        )?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let up = Updater::new();
+        let ready = Ready::new(pes_update_core::control::Control::new("t"));
+        let _ = tokio::time::timeout(Duration::from_secs(5), run(&pes, "m", &up, tx, &ready)).await;
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            2,
+            "닿지 않음 뒤의 401 에서 한 번 더 갱신해요(/mcp/me {}번)",
+            me.load(Ordering::SeqCst)
+        );
+        // 끝내 받지 않는 키 — 업데이터에는 판 탓이 아닌 「계정 없음」
+        assert_eq!(ready.ctrl().health().state, "unlinked");
+        Ok(())
     }
 
     /// 만료된 토큰 + 갱신 거절 → 한 번 알리고 10분 기다린다(예전: 1초마다 갱신을 두 번씩)

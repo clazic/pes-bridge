@@ -110,7 +110,15 @@ pub async fn wait_allowed(
                 return Allowed::Yes;
             }
             Ok((false, why, required)) => {
-                ready.not_ready(&pes.account.id, RunState::Blocked);
+                // 판이 낮아 거절(update_required)이면 outdated — 사람이 막은 blocked 와 다르다(업데이터가 더 새 판을 찾는다)
+                ready.not_ready(
+                    &pes.account.id,
+                    if required.is_some() {
+                        RunState::Outdated
+                    } else {
+                        RunState::Blocked
+                    },
+                );
                 retry = 0;
                 if let Some(r) = &required {
                     // 판이 낮다 — 안내 · 업데이터 부탁(같은 최소 판은 30분에 한 번)
@@ -265,7 +273,11 @@ async fn polish_lane(b: Arc<Bridge>, mut rx: mpsc::Receiver<String>, ctrl: Arc<C
 /// 계정 하나 — 컴퓨터 확인 → 알림 연결 → 갈래 셋. 이 작업을 멈추면(계정 떼기) 안의 작업도 모두 멈춘다(JoinSet)
 async fn account_main(sh: Arc<Shared>, acc: Account) {
     let id = acc.id.to_string();
+    // clone: Arc — 계정 작업이 끝난 뒤에도 준비 상태에 까닭을 적는다
+    let ready = Arc::clone(&sh.ready);
     if let Err(e) = account_inner(sh, acc).await {
+        // 일꾼을 만들지 못했다 — 알리지 않으면 다른 계정의 막힘이 이것을 숨긴다(degraded, 판 탓일 수 있다)
+        ready.not_ready(&id, RunState::Degraded);
         line(&format!("[{id}] 계정을 돌리지 못했어요 — {e:#}"));
     }
 }
@@ -374,6 +386,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
             Who::Me(m) => m,
             Who::Unsure(why) => {
                 // PES 가 답하지 못했다(닿지 않음 · 5xx) — 끊긴 것인지 모르니 아무것도 지우지 않고 30초 뒤 다시 본다
+                sh.ready.not_ready(id, RunState::Offline);
                 if warned.insert(format!("?{id}")) {
                     line(&format!(
                         "[{id}] PES 에 이 연결을 확인하지 못했어요({why}) — 30초마다 다시 확인해요"
@@ -394,6 +407,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
                 });
                 let who = old.as_ref().map_or(id.as_str(), |(_, e)| e.as_str());
                 if twin {
+                    sh.ready.forget(id);
                     account::forget(&acc.dir);
                     match std::fs::remove_dir_all(&acc.dir) {
                         Ok(()) => line(&format!(
@@ -403,10 +417,14 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
                             "[{who}] 끊긴 예전 연결({id})을 지우지 못했어요: {e}"
                         )),
                     }
-                } else if warned.insert(id.to_string()) {
-                    line(&format!(
-                        "[{who}] 연결이 끊겼어요 — 다시 붙이려면: pes-bridge --add (그 계정으로 「허용」)"
-                    ));
+                } else {
+                    // 일할 수 없는 키 — 판 탓이 아니다(unlinked)
+                    sh.ready.not_ready(id, RunState::Unlinked);
+                    if warned.insert(id.to_string()) {
+                        line(&format!(
+                            "[{who}] 연결이 끊겼어요 — 다시 붙이려면: pes-bridge --add (그 계정으로 「허용」)"
+                        ));
+                    }
                 }
                 continue;
             }
@@ -455,7 +473,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
         let handle = tokio::spawn(account_main(Arc::clone(sh), acc));
         live.insert(id.to_string(), Live { uid, handle });
     }
-    sh.ready.ctrl().set_accounts(live.len());
+    sh.ready.set_accounts(live.len());
 }
 
 /// 상시 실행 — 계정이 하나도 없으면 처음처럼 브라우저 「허용」으로 첫 계정을 붙인다
@@ -464,6 +482,8 @@ pub async fn run(sh: Arc<Shared>) -> Result<()> {
         line(&format!("예전 연결 토큰을 옮기지 못했어요 — {e:#}"));
     }
     if account::ids(&sh.paths).is_empty() {
+        // 붙은 계정이 없다 — 「허용」을 기다리는 동안 업데이터에 「계정 없음」(판 탓 아님)
+        sh.ready.set_accounts(0);
         let dir = sh.paths.accounts.join("a1");
         if let Err(e) = crate::oauth::login(&sh.http, &sh.base, &dir, true).await {
             line(&format!(

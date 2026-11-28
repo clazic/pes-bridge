@@ -635,7 +635,7 @@ fn bridge_cmd(
     #[cfg(unix)]
     {
         exec_bits(&ai)?;
-        for b in ["kosis", "kordoc", "ego-browser"] {
+        for b in ["kosis", "kordoc", "ego-browser", "open", "xdg-open"] {
             exec_bits(&bin.join(b))?;
         }
     }
@@ -1251,6 +1251,105 @@ async fn control_state_tells_why_not_ready() -> R<()> {
         h4.as_ref().map(|h| h.state.as_str()),
         Some("offline"),
         "PES 고장: {h4:?}"
+    );
+    Ok(())
+}
+
+/// 제어 창구 상태가 want 가 되기를 기다린다(마지막으로 본 것)
+async fn wait_state(e: &Env, want: &str, secs: u64) -> Option<pes_update_core::control::Health> {
+    let t = Instant::now();
+    let mut last = None;
+    while t.elapsed() < Duration::from_secs(secs) {
+        if let Some(h) = control_health(e.home.path()).await {
+            let hit = h.state == want;
+            last = Some(h);
+            if hit {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    last
+}
+
+/// (브리지 재검수 3 · 2) PES 가 판이 낮다고 하면(update_required) 「막힘」이 아니라 「판이 낮음(outdated)」 —
+/// 업데이터가 막힌 컴퓨터처럼 끝없이 기다리지 않고 더 새 판을 찾는다. 컴퓨터 확인 · 알림 어디서 받든 같다
+#[tokio::test(flavor = "multi_thread")]
+async fn control_state_outdated_when_pes_wants_newer() -> R<()> {
+    for at in ["computer", "live"] {
+        let e = fake_pes_with("claude-code", |f| {
+            f.no_round = true;
+            f.min_at = at;
+        })
+        .await?;
+        let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+        let h = wait_state(&e, "outdated", 20).await;
+        let _ = child.kill().await;
+        assert_eq!(
+            h.as_ref().map(|h| h.state.as_str()),
+            Some("outdated"),
+            "{at} 에서 판이 낮다고 했는데: {h:?}"
+        );
+    }
+    Ok(())
+}
+
+/// (브리지 재검수 3 · 3) 일할 계정이 없으면(로그인 기다림 · PES 가 키를 받지 않음) 「계정 없음(unlinked)」 — 판 탓이 아니다
+#[tokio::test(flavor = "multi_thread")]
+async fn control_state_unlinked_without_working_account() -> R<()> {
+    // 죽은 키(PES /mcp/me 401)
+    let e = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    std::fs::write(accounts(&e).join("a1/key"), "pes_deadkey0123456789abcdefgh")?;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let h = wait_state(&e, "unlinked", 20).await;
+    let _ = child.kill().await;
+    assert_eq!(
+        h.as_ref().map(|h| h.state.as_str()),
+        Some("unlinked"),
+        "죽은 키: {h:?}"
+    );
+    // 계정이 하나도 없음 — 브라우저 「허용」을 기다리는 동안(시험은 가짜 open)
+    let e2 = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    std::fs::remove_dir_all(accounts(&e2))?;
+    let port = free_port()?.to_string();
+    let mut c2 = spawn_bridge_with(
+        &e2,
+        "claude-code",
+        false,
+        false,
+        &[],
+        &[("PES_BRIDGE_PORT", &port)],
+    )?;
+    let h2 = wait_state(&e2, "unlinked", 20).await;
+    let _ = c2.kill().await;
+    assert_eq!(
+        h2.as_ref().map(|h| h.state.as_str()),
+        Some("unlinked"),
+        "계정 없음: {h2:?}"
+    );
+    Ok(())
+}
+
+/// (브리지 재검수 3 · 4) 한 계정은 막혔고 다른 계정은 일꾼을 만들지 못했다(bridge_for 실패) — 막힘(blocked)으로 숨기지 않는다.
+/// 막힘이면 업데이터가 끝없이 기다리는데, 일꾼을 못 만든 것은 판 탓일 수 있다(degraded)
+#[tokio::test(flavor = "multi_thread")]
+async fn control_state_not_blocked_when_another_account_failed() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.deny_computer = true;
+    })
+    .await?;
+    let acc = accounts(&e);
+    // a2: 기기 키 자리(device.json)가 폴더라 일꾼을 만들지 못한다
+    std::fs::create_dir_all(acc.join("a2/device.json"))?;
+    std::fs::write(acc.join("a2/key"), KEY2)?;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let h = wait_state(&e, "degraded", 20).await;
+    let _ = child.kill().await;
+    assert_eq!(
+        h.as_ref().map(|h| h.state.as_str()),
+        Some("degraded"),
+        "a1 막힘 + a2 일꾼 실패: {h:?}"
     );
     Ok(())
 }
