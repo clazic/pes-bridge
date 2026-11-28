@@ -87,6 +87,12 @@ struct Fake {
     min_at: &'static str,
     /// /mcp/live 에 붙으려 한 수(막힌 것까지)
     live_tries: u32,
+    /// /mcp/computer 가 「이 컴퓨터는 안 됨」으로 답한다
+    deny_computer: bool,
+    /// /mcp/computer 가 500(PES 고장 · 끊김 흉내)
+    computer_down: bool,
+    /// /mcp/live 가 503(알림에 붙지 못함)
+    live_down: bool,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -392,6 +398,19 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
             jr(StatusCode::OK, json!({ "ok": true }))
         }
         "/mcp/computer" => {
+            if lock(&st).computer_down {
+                lock(&st).paths.push("/mcp/computer".to_string());
+                return jr(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "시험: PES 고장" }),
+                );
+            }
+            if lock(&st).deny_computer {
+                return jr(
+                    StatusCode::OK,
+                    json!({ "allowed": false, "reason": "시험: 막힌 컴퓨터", "machine": b.get("machine") }),
+                );
+            }
             if lock(&st).min_at == "computer" {
                 return jr(
                     StatusCode::OK,
@@ -490,6 +509,9 @@ async fn live(State(st): State<St>, h: HeaderMap, ws: WebSocketUpgrade) -> Respo
     let (chat, polish) = {
         let mut f = lock(&st);
         f.paths.push("/mcp/live".to_string());
+        if f.live_down {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         f.live_open.push(acc.to_string());
         (f.chat_on, f.polish_on)
     };
@@ -1098,6 +1120,234 @@ async fn evidence_upload_failure_fails_the_tool() -> R<()> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(details.contains("[^unverified]") && !details.contains("[^ev_"));
+    Ok(())
+}
+
+async fn control_health(home: &Path) -> Option<pes_update_core::control::Health> {
+    let l = pes_update_core::layout::Layout::new(home.join(".pes").join("bridge"));
+    let c = pes_update_core::control::Client::new(pes_update_core::control::read_info(&l)?).ok()?;
+    c.health().await.ok()
+}
+
+/// 업데이터 건강 확인이 보는 「준비됨」은 PES 컴퓨터 확인을 통과한 뒤에만, 「알림 붙음」은 /mcp/live 에 붙어 있을 때
+#[tokio::test(flavor = "multi_thread")]
+async fn control_ready_only_after_pes() -> R<()> {
+    // 막힌 컴퓨터 — 제어 창구는 열리지만 준비됨이 아니다
+    let e = fake_pes("claude-code", false).await?;
+    lock(&e.st).deny_computer = true;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let t = Instant::now();
+    let mut seen = None;
+    while t.elapsed() < Duration::from_secs(15) {
+        if let Some(h) = control_health(e.home.path()).await
+            && lock(&e.st).paths.iter().any(|p| p == "/mcp/computer")
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            seen = control_health(e.home.path()).await;
+            if seen.is_none() {
+                seen = Some(h);
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = child.kill().await;
+    let h = seen.ok_or("제어 창구가 열리지 않았거나 컴퓨터 확인을 하지 않았어요")?;
+    assert_ne!(
+        h.state, "ready",
+        "PES 가 이 컴퓨터를 막았는데 준비됨으로 알림"
+    );
+    assert!(!h.live_connected);
+
+    // 허용된 컴퓨터 — 준비됨 + 알림 붙음
+    let e2 = fake_pes("claude-code", false).await?;
+    let mut child2 = spawn_bridge(&e2, "claude-code", false, false)?;
+    let t2 = Instant::now();
+    let mut ok = None;
+    while t2.elapsed() < Duration::from_secs(20) {
+        if let Some(h) = control_health(e2.home.path()).await
+            && h.state == "ready"
+            && h.live_connected
+        {
+            ok = Some(h);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = child2.kill().await;
+    assert!(
+        ok.is_some(),
+        "허용된 컴퓨터인데 준비됨 · 알림 붙음이 아님: {:?}",
+        control_health(e2.home.path()).await
+    );
+    Ok(())
+}
+
+/// 컴퓨터 확인을 마친 뒤 제어 창구 상태를 잠깐 지켜본다(마지막으로 본 것)
+async fn state_after_check(
+    e: &Env,
+    want: &str,
+    secs: u64,
+) -> Option<pes_update_core::control::Health> {
+    let t = Instant::now();
+    let mut last = None;
+    while t.elapsed() < Duration::from_secs(secs) {
+        if lock(&e.st).paths.iter().any(|p| p == "/mcp/computer")
+            && let Some(h) = control_health(e.home.path()).await
+        {
+            let hit = h.state == want;
+            last = Some(h);
+            if hit {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    last
+}
+
+/// (재검수 2) 「준비됨」은 컴퓨터 확인과 알림 연결을 모두 마친 뒤. 그 전에는 왜 준비되지 못했는지 알린다 —
+/// PES 가 막음 = blocked, PES 에 닿지 않음(컴퓨터 확인 오류 · 알림 붙기 실패) = offline. 업데이터가 판 탓인지 가린다
+#[tokio::test(flavor = "multi_thread")]
+async fn control_state_tells_why_not_ready() -> R<()> {
+    // 컴퓨터는 허용인데 알림에 붙지 못함 → 준비됨 아님(offline), 붙으면 준비됨
+    let e = fake_pes("claude-code", false).await?;
+    lock(&e.st).live_down = true;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let h = state_after_check(&e, "offline", 10).await;
+    assert_eq!(
+        h.as_ref().map(|h| h.state.as_str()),
+        Some("offline"),
+        "알림에 못 붙었는데: {h:?}"
+    );
+    lock(&e.st).live_down = false;
+    let h2 = state_after_check(&e, "ready", 20).await;
+    let _ = child.kill().await;
+    assert!(
+        h2.as_ref()
+            .is_some_and(|h| h.state == "ready" && h.live_connected),
+        "알림에 붙은 뒤 준비됨 아님: {h2:?}"
+    );
+
+    // PES 가 막음 → blocked
+    let e2 = fake_pes("claude-code", false).await?;
+    lock(&e2.st).deny_computer = true;
+    let mut c2 = spawn_bridge(&e2, "claude-code", false, false)?;
+    let h3 = state_after_check(&e2, "blocked", 10).await;
+    let _ = c2.kill().await;
+    assert_eq!(
+        h3.as_ref().map(|h| h.state.as_str()),
+        Some("blocked"),
+        "막힌 컴퓨터: {h3:?}"
+    );
+
+    // 컴퓨터 확인이 오류(PES 고장 · 끊김) → offline
+    let e3 = fake_pes("claude-code", false).await?;
+    lock(&e3.st).computer_down = true;
+    let mut c3 = spawn_bridge(&e3, "claude-code", false, false)?;
+    let h4 = state_after_check(&e3, "offline", 10).await;
+    let _ = c3.kill().await;
+    assert_eq!(
+        h4.as_ref().map(|h| h.state.as_str()),
+        Some("offline"),
+        "PES 고장: {h4:?}"
+    );
+    Ok(())
+}
+
+/// (합치기) 컴퓨터 확인에서 막혀 10분을 기다리는 동안에도 업데이터가 drain · exit 하면 곧 끝나고 제어 창구 기록을 지운다
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_while_waiting_for_computer() -> R<()> {
+    let e = fake_pes("claude-code", false).await?;
+    lock(&e.st).deny_computer = true;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let h = state_after_check(&e, "blocked", 15).await;
+    assert_eq!(
+        h.as_ref().map(|h| h.state.as_str()),
+        Some("blocked"),
+        "막힌 컴퓨터: {h:?}"
+    );
+    let l = pes_update_core::layout::Layout::new(e.home.path().join(".pes").join("bridge"));
+    let info = pes_update_core::control::read_info(&l).ok_or("control.json 없음")?;
+    let c = pes_update_core::control::Client::new(info)?;
+    c.drain(60).await?;
+    c.exit().await?;
+    let st = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let st = match st {
+        Ok(s) => s?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("exit 를 받고도 10초 안에 끝나지 않았어요".into());
+        }
+    };
+    assert!(st.success(), "끝난 꼴: {st}");
+    assert!(
+        pes_update_core::control::read_info(&l).is_none(),
+        "끝날 때 control.json 을 지워야 해요"
+    );
+    Ok(())
+}
+
+/// (합치기) 업데이터가 drain(교체 준비)을 걸면 상시 실행은 새 일을 시작하지 않고 미룬다 — 풀리면 그 일을 한다
+#[tokio::test(flavor = "multi_thread")]
+async fn drain_defers_work_until_undrain() -> R<()> {
+    let e = fake_pes("claude-code", false).await?;
+    // 컴퓨터 확인 오류(5초 뒤 다시) 동안 drain 을 건다 — 붙기 전이라 도는 일이 없다
+    lock(&e.st).computer_down = true;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let h = state_after_check(&e, "offline", 15).await;
+    assert_eq!(
+        h.as_ref().map(|h| h.state.as_str()),
+        Some("offline"),
+        "{h:?}"
+    );
+    let l = pes_update_core::layout::Layout::new(e.home.path().join(".pes").join("bridge"));
+    let c = pes_update_core::control::Client::new(
+        pes_update_core::control::read_info(&l).ok_or("control.json 없음")?,
+    )?;
+    c.drain(600).await?;
+    lock(&e.st).computer_down = false;
+    // 알림에 붙어 준비됨이 되지만 drain 중이라 라운드를 돌리지 않는다
+    let ready = state_after_check(&e, "ready", 30).await;
+    assert_eq!(
+        ready.as_ref().map(|h| h.state.as_str()),
+        Some("ready"),
+        "{ready:?}"
+    );
+    // 라운드를 시작하면 곧 beat 를 보낸다 — 12초 동안 beat · 제출 · AI 실행이 없어야 한다
+    let early = wait_for(&e.st, 12, |f| !f.beats.is_empty() || !f.submits.is_empty()).await
+        || step(&ai_log(&e.log), "run").is_some();
+    if early {
+        let _ = child.kill().await;
+        return Err("drain 중인데 라운드를 돌렸어요".into());
+    }
+    c.undrain().await?;
+    let done = wait_for(&e.st, 60, |f| !f.submits.is_empty()).await;
+    let _ = child.kill().await;
+    assert!(done, "drain 을 푼 뒤 미룬 라운드를 하지 않았어요");
+    Ok(())
+}
+
+/// 배포 검사(scripts/release-check.sh)가 읽는 빌드 정보 — 시험 빌드인지 · 운영 키 수
+#[test]
+fn build_info_names_trust() -> R<()> {
+    // 빈 HOME · 닿지 않는 PES — 이 인자를 모르는 판이 진짜 계정으로 켜지지 않게
+    let home = tempfile::tempdir()?;
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
+        .arg("--build-info")
+        .env("HOME", home.path())
+        .env_remove("PES_BRIDGE_CONF")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PES_BASE", "http://127.0.0.1:1")
+        .output()?;
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "--build-info 실패: {s}");
+    assert!(
+        s.starts_with("pes-bridge rust-")
+            && s.contains(" trust=")
+            && s.contains(" production_keys="),
+        "빌드 정보 꼴: {s}"
+    );
     Ok(())
 }
 
@@ -1949,8 +2199,9 @@ async fn update_required_without_updater_only_logs() -> R<()> {
         "{log}"
     );
     assert_eq!(ev.pointer("/detail/asked"), Some(&Value::Bool(false)));
+    // run 폴더는 제어 창구 기록(control.json, ticket-24)으로 생길 수 있다 — 「지금 확인」 표시만 없어야 한다
     assert!(
-        !Path::new(&none).join("run").exists(),
+        !Path::new(&none).join("run").join("check-now").exists(),
         "업데이터가 없으면 표시 파일도 쓰지 않아요"
     );
     assert_eq!(ev.pointer("/detail/min"), Some(&json!(MIN_VER)));

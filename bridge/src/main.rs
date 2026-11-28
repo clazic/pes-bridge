@@ -7,7 +7,8 @@
 //!       pes-bridge --list                붙은 계정과 누구인지
 //!       pes-bridge --remove <번호|이메일>  계정 떼기
 //!       pes-bridge [--account aN] --once 알림 없이 밀린 일(라운드 · 채팅 · 다듬기)을 한 번 보고 끝낸다
-//!       pes-bridge --version · --check
+//!       pes-bridge --version · --check · --build-info · --self-test
+//! 업데이터(pes-bridge-update, 티켓 24)와는 로컬 제어 창구(update-core control: health · drain · exit)로 말한다.
 mod account;
 mod cli;
 mod daemon;
@@ -24,6 +25,7 @@ mod paths;
 mod pes;
 mod proc;
 mod prompt;
+mod ready;
 mod relay;
 mod round;
 mod runner;
@@ -272,13 +274,17 @@ async fn once(paths: paths::Paths, base: &str) -> Result<ExitCode> {
     let b = daemon::bridge_for(base, &paths, &relay, &updater, acc).await?;
     let machine = device::machine_id(&paths.conf).await;
     let host = device::host_facts().await;
-    if !daemon::wait_allowed(
+    // 한 번 확인은 제어 창구를 열지 않는다(업데이터가 보는 것은 상시 실행) — 상태는 이 안에서만 쓴다
+    let ready = ready::Ready::new(pes_update_core::control::Control::new(pes::VERSION));
+    if daemon::wait_allowed(
         &b.pes,
         &daemon::device_info(&machine, &host, &b.pes.account.id),
         true,
         &updater,
+        &ready,
     )
     .await
+        != daemon::Allowed::Yes
     {
         return Ok(ExitCode::from(2));
     }
@@ -305,6 +311,24 @@ async fn real_main() -> Result<ExitCode> {
         println!("{}", pes::VERSION);
         return Ok(ExitCode::SUCCESS);
     }
+    if flag("--build-info") {
+        // 배포 검사(scripts/release-check.sh)가 본다 — 시험 빌드(trust=test)는 내보내지 않는다
+        println!(
+            "pes-bridge {} {} platform={}",
+            pes::VERSION,
+            pes_update_core::trust::build_info(),
+            pes_update_core::manifest::platform_key()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if flag("--self-test") {
+        // 업데이터가 새 판을 미리 띄워 볼 때 — 설정 폴더 · 설치 폴더만 읽는다(네트워크 없음)
+        paths::Paths::new()?;
+        pes_update_core::layout::Layout::from_env()
+            .ok_or_else(|| anyhow::anyhow!("설치 폴더를 찾지 못했어요"))?;
+        println!("ok {}", pes::VERSION);
+        return Ok(ExitCode::SUCCESS);
+    }
     let base = std::env::var("PES_BASE").unwrap_or_else(|_| "https://pes.seliq.kr".to_string());
     let paths = paths::Paths::new()?;
     if flag("--check") {
@@ -323,6 +347,20 @@ async fn real_main() -> Result<ExitCode> {
         return once(paths, &base).await;
     }
     line(&format!("PES 브리지(Rust {}) — {base}", pes::VERSION));
+    // 로컬 제어 창구(업데이터가 쉬는지 묻고 끝내라고 한다). 못 열면 알리고 일은 계속한다 — 업데이터는 교체하지 않는다.
+    // 「준비됨」은 PES 컴퓨터 확인을 통과하고 알림에 붙은 뒤(live.rs) — 그 전에는 왜 준비되지 못했는지(blocked · offline) 알린다
+    let ctrl = pes_update_core::control::Control::new(pes::VERSION);
+    let layout = pes_update_core::layout::Layout::from_env();
+    let mut served = false;
+    match &layout {
+        Some(l) => match pes_update_core::control::serve(&ctrl, l).await {
+            Ok(_) => served = true,
+            Err(e) => line(&format!(
+                "제어 창구를 열지 못했어요 — {e:#} (업데이트는 이 판으로 미뤄져요)"
+            )),
+        },
+        None => line("설치 폴더를 찾지 못해 제어 창구를 열지 않았어요"),
+    }
     let machine = device::machine_id(&paths.conf).await;
     let sh = Arc::new(daemon::Shared {
         base,
@@ -333,11 +371,29 @@ async fn real_main() -> Result<ExitCode> {
         http: http()?,
         machine,
         host: device::host_facts().await,
-        busy: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ready: ready::Ready::new(ctrl),
         updater: Arc::new(updater::Updater::new()),
     });
-    daemon::run(sh).await?;
+    let r = daemon::run(sh).await;
+    if served && let Some(l) = &layout {
+        drop_control_info(l);
+    }
+    r?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// 끝날 때 자기 제어 창구 기록(run/control.json)을 지운다 — 업데이터가 죽은 창구를 묻거나 다시 쓰인 pid 를 끄지 않게.
+/// 다른 프로세스(새로 켜진 판)가 쓴 기록이면 지우지 않는다
+fn drop_control_info(l: &pes_update_core::layout::Layout) {
+    let mine = pes_update_core::control::read_info(l).is_some_and(|i| i.pid == std::process::id());
+    if !mine {
+        return;
+    }
+    if let Err(e) = pes_update_core::control::remove_info(l) {
+        line(&format!(
+            "제어 창구 기록(run/control.json)을 지우지 못했어요 — {e}"
+        ));
+    }
 }
 
 #[tokio::main]

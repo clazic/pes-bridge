@@ -10,16 +10,17 @@ use crate::local::Local;
 use crate::log::line;
 use crate::paths::Paths;
 use crate::pes::{self, Pes};
+use crate::ready::Ready;
 use crate::relay::Relay;
 use crate::round::{self, Bridge};
 use crate::runner::Limits;
 use crate::updater::Updater;
 use crate::vault::Vault;
 use anyhow::{Context, Result};
+use pes_update_core::control::{Busy, Control, RunState};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -33,26 +34,28 @@ pub struct Shared {
     pub machine: String,
     /// 컴퓨터 이름 · OS 판 · MAC(켤 때 한 번 읽음)
     pub host: crate::device::HostFacts,
-    /// 지금 도는 일 수(라운드 · 채팅 · 다듬기, 모든 계정) — 업데이터(티켓 24)가 「쉬는 중」을 볼 자리
-    pub busy: Arc<AtomicUsize>,
+    /// 업데이터(티켓 24)와 말하는 제어 창구 상태 — 계정 여럿의 준비됨 · 알림 붙음을 모으고,
+    /// 도는 일 수(라운드 · 채팅 · 다듬기, 모든 계정)로 「쉬는 중」을 알리며 drain 중이면 새 일을 시작하지 않는다
+    pub ready: Arc<Ready>,
     /// 판이 낮을 때 업데이터에 「지금 확인」 부탁(컴퓨터에 하나 — 계정마다 따로 부르지 않게)
     pub updater: Arc<Updater>,
 }
 
-/// 도는 동안 busy 를 하나 올려 두는 표
-struct Busy(Arc<AtomicUsize>);
-
-impl Busy {
-    fn new(c: &Arc<AtomicUsize>) -> Self {
-        c.fetch_add(1, Ordering::SeqCst);
-        // clone: Arc — 표가 사라질 때 같은 셈을 내린다
-        Self(Arc::clone(c))
-    }
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+/// 일을 시작할 「바쁨」 표 — 업데이터가 drain(교체 준비) 중이면 풀릴 때까지 5초마다 다시 본다(일은 버리지 않고 미룬다).
+/// 새 판으로 바뀌면 이 프로세스는 끝나고, 새 판이 알림에 붙을 때 밀린 일을 다시 본다
+async fn ticket(ctrl: &Arc<Control>, account: &str, lane: &str) -> Busy {
+    let mut said = false;
+    loop {
+        if let Some(b) = ctrl.work() {
+            return b;
+        }
+        if !said {
+            line(&format!(
+                "[{account}] 업데이트 대기(drain) 중 — {lane} 일을 미뤄요"
+            ));
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -74,11 +77,29 @@ pub fn device_info(machine: &str, host: &crate::device::HostFacts, account: &str
         "bridge_ver": pes::VERSION, "node_ver": "", "engines": engines, "account": account })
 }
 
-/// 이 컴퓨터로 PES 를 써도 될 때까지(안 되면 10분마다 다시 묻는다). once 면 한 번만 묻고 결과를 돌려준다
-pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool, updater: &Updater) -> bool {
+/// 컴퓨터 확인 결과
+#[derive(Debug, PartialEq, Eq)]
+pub enum Allowed {
+    Yes,
+    /// once 인데 허용되지 않았다
+    No,
+    /// 기다리는 동안 업데이터가 끝내라고 했다(새 판으로 바꾸는 중)
+    Exit,
+}
+
+/// 이 컴퓨터로 PES 를 써도 될 때까지. 막혔으면 10분마다, PES 에 닿지 않으면 5초부터 두 배씩(10분까지) 다시 묻는다.
+/// 그동안 업데이터에 왜 준비되지 못했는지(blocked · offline) 알리고, 업데이터가 끝내라고 하면 기다림을 멈춘다. once 면 한 번만 묻는다
+pub async fn wait_allowed(
+    pes: &Pes,
+    info: &Value,
+    once: bool,
+    updater: &Updater,
+    ready: &Ready,
+) -> Allowed {
     let mut said = String::new();
+    let mut retry: u32 = 0;
     loop {
-        match pes.computer(info).await {
+        let wait = match pes.computer(info).await {
             Ok((true, _, _)) => {
                 if !said.is_empty() {
                     line(&format!(
@@ -86,9 +107,11 @@ pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool, updater: &Updater
                         pes.account.id
                     ));
                 }
-                return true;
+                return Allowed::Yes;
             }
             Ok((false, why, required)) => {
+                ready.not_ready(&pes.account.id, RunState::Blocked);
+                retry = 0;
                 if let Some(r) = &required {
                     // 판이 낮다 — 안내 · 업데이터 부탁(같은 최소 판은 30분에 한 번)
                     updater.report(pes, r).await;
@@ -100,19 +123,29 @@ pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool, updater: &Updater
                     ));
                 }
                 said = why;
+                Duration::from_secs(600)
             }
             Err(e) => {
+                // 교체 순간 PES 가 잠깐 끊긴 것이면 곧 다시 붙게 — 10분을 기다리지 않는다
+                ready.not_ready(&pes.account.id, RunState::Offline);
+                let w = Duration::from_secs(600.min(5u64 << retry.min(7)));
+                retry += 1;
                 line(&format!(
-                    "[{}] 컴퓨터 확인 오류 — {e:#} (10분 뒤 다시)",
-                    pes.account.id
+                    "[{}] 컴퓨터 확인 오류 — {e:#} ({}초 뒤 다시)",
+                    pes.account.id,
+                    w.as_secs()
                 ));
                 said = "오류".to_string();
+                w
             }
-        }
+        };
         if once {
-            return false;
+            return Allowed::No;
         }
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = ready.ctrl().exit_requested() => return Allowed::Exit,
+        }
     }
 }
 
@@ -152,14 +185,14 @@ async fn round_lane(
     b: Arc<Bridge>,
     mut rx: mpsc::Receiver<String>,
     chat: mpsc::Sender<String>,
-    busy: Arc<AtomicUsize>,
+    ctrl: Arc<Control>,
 ) {
     // 라운드는 한 번에 하나 — 알림이 몰리면 2초 모아 한 번 확인한다. 실패해도 다음 알림을 받는다
     while let Some(why) = rx.recv().await {
         tokio::time::sleep(Duration::from_secs(2)).await;
         while rx.try_recv().is_ok() {}
         {
-            let _b = Busy::new(&busy);
+            let _b = ticket(&ctrl, &b.pes.account.id, "라운드").await;
             if let Err(e) = round::handle(&b, &why).await {
                 line(&format!(
                     "[{}] 라운드 일 확인 오류 — {e:#}",
@@ -177,13 +210,13 @@ async fn chat_lane(
     b: Arc<Bridge>,
     mut rx: mpsc::Receiver<String>,
     me: mpsc::Sender<String>,
-    busy: Arc<AtomicUsize>,
+    ctrl: Arc<Control>,
 ) {
     let mut tries: u32 = 0;
     while let Some(why) = rx.recv().await {
         while rx.try_recv().is_ok() {}
         let left = {
-            let _b = Busy::new(&busy);
+            let _b = ticket(&ctrl, &b.pes.account.id, "채팅").await;
             match crate::task::handle(&b, Kind::Chat, &why).await {
                 Ok(n) => n,
                 Err(e) => {
@@ -219,10 +252,10 @@ async fn chat_lane(
     }
 }
 
-async fn polish_lane(b: Arc<Bridge>, mut rx: mpsc::Receiver<String>, busy: Arc<AtomicUsize>) {
+async fn polish_lane(b: Arc<Bridge>, mut rx: mpsc::Receiver<String>, ctrl: Arc<Control>) {
     while let Some(why) = rx.recv().await {
         while rx.try_recv().is_ok() {}
-        let _b = Busy::new(&busy);
+        let _b = ticket(&ctrl, &b.pes.account.id, "다듬기").await;
         if let Err(e) = crate::task::handle(&b, Kind::Polish, &why).await {
             line(&format!("[{}] 다듬기 오류 — {e:#}", b.pes.account.id));
         }
@@ -240,7 +273,10 @@ async fn account_main(sh: Arc<Shared>, acc: Account) {
 async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
     let b = bridge_for(&sh.base, &sh.paths, &sh.relay, &sh.updater, acc).await?;
     let info = device_info(&sh.machine, &sh.host, &b.pes.account.id);
-    wait_allowed(&b.pes, &info, false, &sh.updater).await;
+    if wait_allowed(&b.pes, &info, false, &sh.updater, &sh.ready).await != Allowed::Yes {
+        // 업데이터가 끝내라고 했다 — 상시 실행(run)이 프로세스를 끝낸다
+        return Ok(());
+    }
     let mut set = JoinSet::new();
     let (tx, mut rx) = mpsc::channel::<Work>(64);
     let (rtx, rrx) = mpsc::channel::<String>(64);
@@ -251,22 +287,28 @@ async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
         Arc::clone(&b),
         rrx,
         ctx.clone(),
-        Arc::clone(&sh.busy),
+        Arc::clone(sh.ready.ctrl()),
     ));
     set.spawn(chat_lane(
         Arc::clone(&b),
         crx,
         ctx.clone(),
-        Arc::clone(&sh.busy),
+        Arc::clone(sh.ready.ctrl()),
     ));
-    set.spawn(polish_lane(Arc::clone(&b), prx, Arc::clone(&sh.busy)));
+    set.spawn(polish_lane(
+        Arc::clone(&b),
+        prx,
+        Arc::clone(sh.ready.ctrl()),
+    ));
     // clone: Arc — 알림 작업이 일꾼과 같은 PES 연결을 함께 쓴다(작업이 'static 이라 빌릴 수 없다)
     let pes = Arc::clone(&b.pes);
     // clone: 기기 ID 글 — 알림 작업이 자기 몫으로 갖는다
     let machine = sh.machine.clone();
     // clone: Arc — 알림 작업이 컴퓨터에 하나인 업데이터 부탁 간격을 함께 쓴다
     let updater = Arc::clone(&sh.updater);
-    set.spawn(async move { live::run(&pes, &machine, &updater, tx).await });
+    // clone: Arc — 알림 작업이 붙음 · 끊김을 컴퓨터에 하나인 제어 창구 상태에 적는다
+    let ready = Arc::clone(&sh.ready);
+    set.spawn(async move { live::run(&pes, &machine, &updater, tx, &ready).await });
     while let Some(w) = rx.recv().await {
         // 갈래가 밀려 가득 찼으면(64) 이번 알림은 버린다 — 이미 확인이 줄에 있다
         let _ = match w {
@@ -312,6 +354,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
         if !ids.contains(id) {
             l.handle.abort();
             account::forget(&sh.paths.accounts.join(id));
+            sh.ready.forget(id);
             line(&format!("[{id}] 계정을 뺐어요"));
             return false;
         }
@@ -396,6 +439,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
             if let Some(l) = live.remove(&dup) {
                 l.handle.abort();
             }
+            sh.ready.forget(&dup);
             account::forget(&dacc.dir);
             if let Err(e) = std::fs::remove_dir_all(&dacc.dir) {
                 line(&format!(
@@ -411,6 +455,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
         let handle = tokio::spawn(account_main(Arc::clone(sh), acc));
         live.insert(id.to_string(), Live { uid, handle });
     }
+    sh.ready.ctrl().set_accounts(live.len());
 }
 
 /// 상시 실행 — 계정이 하나도 없으면 처음처럼 브라우저 「허용」으로 첫 계정을 붙인다
@@ -430,6 +475,13 @@ pub async fn run(sh: Arc<Shared>) -> Result<()> {
     let mut warned: HashSet<String> = HashSet::new();
     loop {
         sync(&sh, &mut live, &mut warned).await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        // 기다리는 동안 업데이터가 끝내라고 하면(drain 뒤 exit — 도는 일이 없을 때만 온다) 끝낸다. 계정 작업은 프로세스와 함께 멈춘다
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            () = sh.ready.ctrl().exit_requested() => {
+                line("업데이터가 끝내라고 해서 끝내요(새 판으로 바꾸는 중)");
+                return Ok(());
+            }
+        }
     }
 }

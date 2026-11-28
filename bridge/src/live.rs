@@ -3,9 +3,11 @@
 //! 알림 갈래: 「<slug> chat」 → 채팅, 「<slug> polish」 → 다듬기, 「<slug> rag」(내 자료 다듬기)는 옮기지 않아 무시, 그 밖은 라운드.
 use crate::log::line;
 use crate::pes::{MeStatus, Pes};
+use crate::ready::Ready;
 use crate::updater::{Required, Updater};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use pes_update_core::control::RunState;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -58,7 +60,7 @@ async fn late_required(pes: &Pes, key: &str, machine: &str) -> Option<Required> 
 }
 
 /// 한 번 붙어 끊길 때까지. 돌려주는 값: 다음에 붙기 전 기다릴 시간
-async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
+async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>, ready: &Ready) -> Result<Duration> {
     let key = pes.key().await?;
     let url = format!("{}/mcp/live", pes.base.replacen("http", "ws", 1));
     let mut req = url
@@ -101,6 +103,9 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
         }
     };
     line(&format!("[{}] PES 알림에 붙었어요", pes.account.id));
+    // 업데이터 건강 확인의 「알림 연결」 — 끊기면 run 이 내린다.
+    // 「준비됨」은 컴퓨터 확인(daemon::wait_allowed)을 통과하고 여기서 처음 붙었을 때 — 한 번 준비되면 끊겨도 준비됨으로 둔다(잠깐 끊김을 고장으로 보지 않게)
+    ready.live(&pes.account.id, true);
     for w in [
         Work::Round("붙음 · 밀린 일 확인".to_string()),
         Work::Chat("붙음 · 밀린 채팅".to_string()),
@@ -125,6 +130,7 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
                     let code = f.as_ref().map(|x| u16::from(x.code)).unwrap_or(0);
                     let reason = f.as_ref().map(|x| x.reason.as_str().to_string()).unwrap_or_default();
                     if code == 4003 {
+                        ready.not_ready(&pes.account.id, RunState::Blocked);
                         line(&format!("[{}] PES 관리자가 이 컴퓨터를 막아 연결이 끊겼어요 {reason} — 10분 뒤 다시 확인해요", pes.account.id));
                         return Ok(Duration::from_secs(600));
                     }
@@ -145,13 +151,15 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
 /// 끊기면 다시 붙는다(1초 ~ 60초, 막혔거나 판이 낮으면 10분 — 판이 낮으면 업데이터에 「지금 확인」을 부탁한다).
 /// 붙지 못했을 때 PES 가 이 키를 받지 않으면(401) 토큰을 한 번 갱신해 보고, 안 되면(갱신 거절 · 갱신한 토큰도 401 ·
 /// 다른 곳에서 새로 「허용」했거나 연결 취소) 죽은 키로 두드리지 않는다 — 다시 붙이라고 한 번 알리고 10분마다만 본다(Node 브리지 failed 와 같다).
-pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>) {
+pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>, ready: &Ready) {
     let mut retry: u32 = 0;
     let mut dead = false;
     // 바로 앞에서 401 때문에 토큰을 갱신했다 — 또 401 이면 갱신을 되풀이하지 않고 죽은 것으로 본다
     let mut refreshed = false;
     loop {
-        let err = match once(pes, machine, &tx).await {
+        let r = once(pes, machine, &tx, ready).await;
+        ready.live(&pes.account.id, false);
+        let err = match r {
             Ok(w) => {
                 retry = 0;
                 dead = false;
@@ -161,6 +169,8 @@ pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>) 
             }
             Err(e) => e,
         };
+        // 아직 준비되기 전이면 「PES 에 닿지 않음」을 알린다(업데이터가 판 탓으로 보지 않게). 준비된 뒤면 Ready 가 무시한다
+        ready.not_ready(&pes.account.id, RunState::Offline);
         let err = match err.downcast::<Required>() {
             Ok(r) => {
                 updater.report(pes, &r).await;
@@ -294,7 +304,8 @@ mod dead_key {
         )?;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let up = Updater::new();
-        let _ = tokio::time::timeout(Duration::from_secs(3), run(&pes, "m", &up, tx)).await;
+        let ready = Ready::new(pes_update_core::control::Control::new("t"));
+        let _ = tokio::time::timeout(Duration::from_secs(3), run(&pes, "m", &up, tx, &ready)).await;
         Ok(n.load(Ordering::SeqCst))
     }
 
@@ -362,7 +373,8 @@ mod late_body {
             },
         )?;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let e = match once(&pes, "m", &tx).await {
+        let ready = Ready::new(pes_update_core::control::Control::new("t"));
+        let e = match once(&pes, "m", &tx, &ready).await {
             Ok(_) => anyhow::bail!("붙으면 안 돼요"),
             Err(e) => e,
         };
