@@ -35,6 +35,8 @@ struct Fake {
     beats: Vec<Value>,
     logs: Vec<Value>,
     bad_sig: u32,
+    /// /mcp/computer 가 「이 컴퓨터는 안 됨」으로 답한다
+    deny_computer: bool,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -190,10 +192,13 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
             StatusCode::OK,
             json!({ "id": 7, "email": "t22@example.com", "engine": lock(&st).engine }),
         ),
-        "/mcp/computer" => jr(
-            StatusCode::OK,
-            json!({ "allowed": true, "machine": b.get("machine") }),
-        ),
+        "/mcp/computer" => {
+            let allowed = !lock(&st).deny_computer;
+            jr(
+                StatusCode::OK,
+                json!({ "allowed": allowed, "reason": if allowed { "" } else { "시험: 막힌 컴퓨터" }, "machine": b.get("machine") }),
+            )
+        }
         "/mcp/beat" => {
             lock(&st).beats.push(b);
             jr(StatusCode::OK, json!({ "ok": true }))
@@ -358,6 +363,7 @@ fn spawn_bridge(
     };
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
         .env("HOME", e.home.path())
+        .env_remove("PES_UPDATE_HOME")
         .env_remove("PES_BRIDGE_CONF")
         .env_remove("XDG_CONFIG_HOME")
         .env("PES_BASE", &e.base)
@@ -796,6 +802,80 @@ async fn evidence_upload_failure_fails_the_tool() -> R<()> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(details.contains("[^unverified]") && !details.contains("[^ev_"));
+    Ok(())
+}
+
+async fn control_health(home: &Path) -> Option<pes_update_core::control::Health> {
+    let l = pes_update_core::layout::Layout::new(home.join(".pes").join("bridge"));
+    let c = pes_update_core::control::Client::new(pes_update_core::control::read_info(&l)?).ok()?;
+    c.health().await.ok()
+}
+
+/// 업데이터 건강 확인이 보는 「준비됨」은 PES 컴퓨터 확인을 통과한 뒤에만, 「알림 붙음」은 /mcp/live 에 붙어 있을 때
+#[tokio::test(flavor = "multi_thread")]
+async fn control_ready_only_after_pes() -> R<()> {
+    // 막힌 컴퓨터 — 제어 창구는 열리지만 준비됨이 아니다
+    let e = fake_pes("claude-code", false).await?;
+    lock(&e.st).deny_computer = true;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let t = Instant::now();
+    let mut seen = None;
+    while t.elapsed() < Duration::from_secs(15) {
+        if let Some(h) = control_health(e.home.path()).await
+            && lock(&e.st).paths.iter().any(|p| p == "/mcp/computer")
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            seen = control_health(e.home.path()).await;
+            if seen.is_none() {
+                seen = Some(h);
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = child.kill().await;
+    let h = seen.ok_or("제어 창구가 열리지 않았거나 컴퓨터 확인을 하지 않았어요")?;
+    assert_ne!(h.state, "ready", "PES 가 이 컴퓨터를 막았는데 준비됨으로 알림");
+    assert!(!h.live_connected);
+
+    // 허용된 컴퓨터 — 준비됨 + 알림 붙음
+    let e2 = fake_pes("claude-code", false).await?;
+    let mut child2 = spawn_bridge(&e2, "claude-code", false, false)?;
+    let t2 = Instant::now();
+    let mut ok = None;
+    while t2.elapsed() < Duration::from_secs(20) {
+        if let Some(h) = control_health(e2.home.path()).await
+            && h.state == "ready"
+            && h.live_connected
+        {
+            ok = Some(h);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = child2.kill().await;
+    assert!(ok.is_some(), "허용된 컴퓨터인데 준비됨 · 알림 붙음이 아님: {:?}", control_health(e2.home.path()).await);
+    Ok(())
+}
+
+/// 배포 검사(scripts/release-check.sh)가 읽는 빌드 정보 — 시험 빌드인지 · 운영 키 수
+#[test]
+fn build_info_names_trust() -> R<()> {
+    // 빈 HOME · 닿지 않는 PES — 이 인자를 모르는 판이 진짜 계정으로 켜지지 않게
+    let home = tempfile::tempdir()?;
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
+        .arg("--build-info")
+        .env("HOME", home.path())
+        .env_remove("PES_BRIDGE_CONF")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PES_BASE", "http://127.0.0.1:1")
+        .output()?;
+    let s = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "--build-info 실패: {s}");
+    assert!(
+        s.starts_with("pes-bridge rust-") && s.contains(" trust=") && s.contains(" production_keys="),
+        "빌드 정보 꼴: {s}"
+    );
     Ok(())
 }
 

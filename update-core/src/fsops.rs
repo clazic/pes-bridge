@@ -16,11 +16,36 @@ fn tmp_beside(dest: &Path) -> std::io::Result<PathBuf> {
     Ok(dir.join(format!(".{name}.tmp-{}-{}", std::process::id(), rand::random::<u32>())))
 }
 
+/// 새 파일을 만든다. private 면 유닉스에서 만들 때부터 0600(만든 뒤 권한을 바꾸는 틈이 없게)
+pub fn create_file(p: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    o.open(p)
+}
+
+/// 폴더를 만든다(이미 있으면 그대로). 유닉스에서 권한을 0700 으로 — 토큰 파일이 드는 폴더(run/)
+pub fn create_private_dir(p: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(p)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// 바이트를 한 번에 바뀌게 쓴다(임시 파일 + fsync + 이름 바꾸기)
 pub fn write_atomic(dest: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     let tmp = tmp_beside(dest)?;
     let r = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = create_file(&tmp, private)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -106,4 +131,24 @@ pub fn sha256_file(p: &Path) -> std::io::Result<(String, u64)> {
 
 pub fn sha256_bytes(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// 9. 비밀 파일(토큰)은 만들 때부터 0600 — 만든 뒤 권한을 바꾸는 틈에 남이 읽지 못하게
+    #[test]
+    fn private_file_is_0600_from_creation() -> std::io::Result<()> {
+        let d = tempfile::tempdir()?;
+        let p = d.path().join("t");
+        let f = create_file(&p, true)?;
+        let mode = f.metadata()?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "만들자마자 {mode:o}");
+        let q = d.path().join("u");
+        let g = create_file(&q, false)?;
+        assert_ne!(g.metadata()?.permissions().mode() & 0o077, 0, "보통 파일은 umask 그대로");
+        Ok(())
+    }
 }

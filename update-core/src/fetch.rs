@@ -23,10 +23,10 @@ fn loopback(u: &Url) -> bool {
     matches!(u.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]"))
 }
 
-/// 허용: 기본 호스트 + 목록 주소의 호스트(PES_UPDATE_URL), https. 127.0.0.1 은 http 도.
-fn allowed(u: &Url, extra_host: Option<&str>) -> bool {
+/// 허용: 기본 호스트 + 목록 주소의 호스트(PES_UPDATE_URL), https. 127.0.0.1 은 첫 주소가 루프백일 때만(시험 서버), http 도.
+fn allowed(u: &Url, extra_host: Option<&str>, allow_loopback: bool) -> bool {
     if loopback(u) {
-        return matches!(u.scheme(), "http" | "https");
+        return allow_loopback && matches!(u.scheme(), "http" | "https");
     }
     u.scheme() == "https"
         && u
@@ -36,7 +36,11 @@ fn allowed(u: &Url, extra_host: Option<&str>) -> bool {
 
 pub struct Fetcher {
     http: reqwest::Client,
+    /// 넘겨주기를 따라가지 않는 것 — latest 주소를 실제 릴리스 주소로 한 번만 정할 때
+    plain: reqwest::Client,
     pub manifest_url: Url,
+    extra_host: Option<String>,
+    allow_loopback: bool,
 }
 
 pub enum Got {
@@ -53,13 +57,16 @@ impl Fetcher {
         let u = Url::parse(manifest_url)
             .map_err(|e| net(format!("목록 주소가 틀려요({manifest_url}): {e}")))?;
         let extra = u.host_str().map(str::to_string);
-        if !allowed(&u, extra.as_deref()) {
+        let allow_loopback = loopback(&u);
+        if !allowed(&u, extra.as_deref(), allow_loopback) {
             return Err(net(format!("목록 주소는 https 만 써요: {u}")));
         }
+        // clone: 넘겨주기 규칙(따로 사는 닫힘)이 자기 몫의 호스트 이름을 갖는다
+        let extra_p = extra.clone();
         let policy = reqwest::redirect::Policy::custom(move |a| {
             if a.previous().len() >= 5 {
                 a.error("넘겨주기가 5번을 넘었어요")
-            } else if !allowed(a.url(), extra.as_deref()) {
+            } else if !allowed(a.url(), extra_p.as_deref(), allow_loopback) {
                 a.error("허용하지 않은 곳으로 넘겨주었어요")
             } else {
                 a.follow()
@@ -72,10 +79,61 @@ impl Fetcher {
             .user_agent(concat!("pes-bridge-update/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| net(format!("받기 준비 실패: {e}")))?;
+        let plain = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent(concat!("pes-bridge-update/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| net(format!("받기 준비 실패: {e}")))?;
         Ok(Self {
             http,
+            plain,
             manifest_url: u,
+            extra_host: extra,
+            allow_loopback,
         })
+    }
+
+    /// latest 주소(…/releases/latest/download/manifest.json)를 실제 릴리스 주소(…/releases/download/vX/manifest.json)로 정한다.
+    /// 같은 호스트 안의 넘겨주기만 따라간다(파일 저장소 호스트로 가는 넘겨주기에서 멈춤). 서명 · 실행 파일은 이 주소 옆에서 받는다 —
+    /// 받는 도중 새 릴리스가 나와도 목록 · 서명 · 실행 파일이 다른 릴리스에서 섞이지 않게.
+    pub async fn resolve_release(&self) -> Result<Url, Fail> {
+        // clone: 따라가며 바꾸는 자기 몫의 주소 — 원래 목록 주소는 호스트 비교에 그대로 둔다
+        let mut cur = self.manifest_url.clone();
+        for _ in 0..5 {
+            let r = self
+                .plain
+                .get(cur.as_str())
+                .send()
+                .await
+                .map_err(|e| net(format!("{cur} 를 받지 못했어요: {e}")))?;
+            if !r.status().is_redirection() {
+                break;
+            }
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|l| cur.join(l).ok())
+            else {
+                break;
+            };
+            if loc.host_str() != self.manifest_url.host_str() || loc.port() != self.manifest_url.port() {
+                break;
+            }
+            if !allowed(&loc, self.extra_host.as_deref(), self.allow_loopback) {
+                return Err(net(format!("허용하지 않은 곳으로 넘겨주었어요: {loc}")));
+            }
+            cur = loc;
+        }
+        Ok(cur)
+    }
+
+    /// 정한 릴리스 주소 옆 파일 주소
+    pub fn sibling_of(base: &Url, name: &str) -> Result<Url, Fail> {
+        base.join(name)
+            .map_err(|e| net(format!("파일 주소를 만들지 못했어요({name}): {e}")))
     }
 
     /// 목록 옆 파일 주소(같은 릴리스 안)
@@ -204,11 +262,14 @@ mod tests {
     #[test]
     fn hosts() -> Result<(), url::ParseError> {
         let gh = Url::parse("https://github.com/x")?;
-        assert!(allowed(&gh, None));
-        assert!(!allowed(&Url::parse("http://github.com/x")?, None));
-        assert!(!allowed(&Url::parse("https://evil.example/x")?, None));
-        assert!(allowed(&Url::parse("https://mirror.example/x")?, Some("mirror.example")));
-        assert!(allowed(&Url::parse("http://127.0.0.1:9/x")?, None));
+        assert!(allowed(&gh, None, false));
+        assert!(!allowed(&Url::parse("http://github.com/x")?, None, false));
+        assert!(!allowed(&Url::parse("https://evil.example/x")?, None, false));
+        assert!(allowed(&Url::parse("https://mirror.example/x")?, Some("mirror.example"), false));
+        assert!(allowed(&Url::parse("http://127.0.0.1:9/x")?, None, true));
+        // 13. 첫 주소가 루프백이 아니면 루프백으로 넘겨주는 것을 받지 않는다
+        assert!(!allowed(&Url::parse("http://127.0.0.1:9/x")?, None, false));
+        assert!(!allowed(&Url::parse("https://localhost/x")?, Some("github.com"), false));
         Ok(())
     }
 }

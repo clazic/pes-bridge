@@ -84,6 +84,16 @@ async fn real_main() -> Result<ExitCode> {
         println!("{}", pes::VERSION);
         return Ok(ExitCode::SUCCESS);
     }
+    if flag("--build-info") {
+        // 배포 검사(scripts/release-check.sh)가 본다 — 시험 빌드(trust=test)는 내보내지 않는다
+        println!(
+            "pes-bridge {} {} platform={}",
+            pes::VERSION,
+            pes_update_core::trust::build_info(),
+            pes_update_core::manifest::platform_key()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     if flag("--check") {
         return Ok(check().await);
     }
@@ -126,7 +136,7 @@ async fn real_main() -> Result<ExitCode> {
             None => line("설치 폴더를 찾지 못해 제어 창구를 열지 않았어요"),
         }
         ctrl.set_accounts(1);
-        ctrl.set_state(pes_update_core::control::RunState::Ready);
+        // 「준비됨」은 PES 컴퓨터 확인을 통과한 뒤에 알린다(아래) — 켜지기만 한 판을 업데이터가 건강하다고 보지 않게
     }
     let machine = device::machine_id(&paths.conf).await;
     let engines: Vec<&str> = [
@@ -150,7 +160,10 @@ async fn real_main() -> Result<ExitCode> {
     // 이 컴퓨터로 PES 를 써도 되나 — --once 도 이 확인을 거친다. 안 되면 10분마다 다시 묻는다(--once 는 끝낸다)
     loop {
         match b.pes.computer(&info).await {
-            Ok((true, _, _)) => break,
+            Ok((true, _, _)) => {
+                ctrl.set_state(pes_update_core::control::RunState::Ready);
+                break;
+            }
             Ok((false, why, _)) => line(&format!(
                 "이 컴퓨터는 지금 PES 를 쓸 수 없어요 — {why} (10분마다 다시 확인해요)"
             )),
@@ -181,7 +194,9 @@ async fn real_main() -> Result<ExitCode> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
     // clone: Arc — 알림 작업과 라운드 작업이 같은 PES 연결을 함께 쓴다
     let pes2 = Arc::clone(&b.pes);
-    tokio::spawn(async move { live::run(&pes2, &machine, tx).await });
+    // clone: Arc — 알림 작업이 붙음 · 끊김을 제어 창구 상태에 적는다
+    let ctrl2 = Arc::clone(&ctrl);
+    tokio::spawn(async move { live::run(&pes2, &machine, tx, &ctrl2).await });
     // 라운드는 한 번에 하나 — 알림이 몰리면 2초 모아 한 번 확인한다. 실패해도 다음 알림을 받는다
     // drain 중이면 일을 시작하지 않고 미뤄 둔다(풀리면 5초 안에 확인, 새 판으로 바뀌면 새 판이 붙을 때 밀린 일을 본다)
     let mut missed: Option<String> = None;
@@ -220,11 +235,16 @@ async fn real_main() -> Result<ExitCode> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match real_main().await {
+    let code = match real_main().await {
         Ok(c) => c,
         Err(e) => {
             line(&format!("PES 브리지를 시작하지 못했어요 — {e:#}"));
             ExitCode::from(1)
         }
+    };
+    // 끝날 때 자기 제어 창구 기록(run/control.json)을 지운다 — 업데이터가 죽은 창구를 묻거나 다시 쓰인 pid 를 끄지 않게
+    if let Some(l) = pes_update_core::layout::Layout::from_env() {
+        pes_update_core::control::remove_info(&l);
     }
+    code
 }

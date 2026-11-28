@@ -68,7 +68,7 @@ impl Trust {
             .map_err(|e| Fail::new(Reason::SigBad, format!("서명 파일을 읽지 못했어요: {e}")))?;
         if self.keys.is_empty() {
             return Err(Fail::new(
-                Reason::SigKeyUnknown,
+                Reason::NoTrustKeys,
                 "믿는 공개 키가 없어요(이 빌드에는 운영 키가 아직 들어 있지 않아요)",
             ));
         }
@@ -82,6 +82,16 @@ impl Trust {
                         return Err(Fail::new(
                             Reason::SigCommentMismatch,
                             format!("서명 주석 「{tc}」이 목록 본문 「{want}」과 달라요"),
+                        ));
+                    }
+                    if manifest.channel != crate::manifest::CHANNEL {
+                        return Err(Fail::new(
+                            Reason::ChannelMismatch,
+                            format!(
+                                "목록 채널 「{}」 이 이 업데이터가 받는 채널 「{}」 이 아니에요",
+                                manifest.channel,
+                                crate::manifest::CHANNEL
+                            ),
                         ));
                     }
                     return Ok(Verified {

@@ -82,7 +82,16 @@ mod t {
             return 0;
         }
         if rest.iter().any(|a| a == "--self-test") {
-            let fail = mode == "selftest_fail" || (mode == "fail_in_bin" && me.contains("/bin/"));
+            let in_bin = me.contains("/bin/");
+            if mode == "fail_in_bin_rm_prev" && in_bin {
+                // 되돌리기에 쓸 옛 업데이터를 지워 되돌리기 복사를 실패시킨다
+                let prev = Path::new(me).parent().and_then(Path::parent).map(|r| r.join("prev").join("pes-bridge-update"));
+                if let Some(p) = prev {
+                    let _ = std::fs::remove_file(p);
+                }
+                return 1;
+            }
+            let fail = mode == "selftest_fail" || (mode == "fail_in_bin" && in_bin);
             return if fail { 1 } else { 0 };
         }
         0
@@ -146,6 +155,7 @@ mod t {
         updater_min: Option<String>,
         updater: Option<(&'static str, &'static str)>,
         status500: bool,
+        channel: Option<&'static str>,
     }
 
     struct Env {
@@ -156,10 +166,15 @@ mod t {
         base: String,
         pk: String,
         old: Option<u32>,
+        /// launchd 흉내 관리자(끝나면 bin/pes-bridge 를 바로 다시 띄움)를 멈추는 표
+        sup: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl Drop for Env {
         fn drop(&mut self) {
+            if let Some(s) = &self.sup {
+                s.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if let Some(p) = self.old {
                 pes_update_core::proc::kill(p);
             }
@@ -171,11 +186,37 @@ mod t {
 
     impl Env {
         async fn new(keys: &Keys, old_mode: &str) -> Result<Self> {
+            Self::new_with(keys, old_mode, false).await
+        }
+
+        /// supervised: 업데이터 대신 launchd 흉내 관리자가 브리지를 켠다(KeepAlive — 끝나면 bin 을 바로 다시 띄움)
+        async fn new_with(keys: &Keys, old_mode: &str, supervised: bool) -> Result<Self> {
             let dir = tempfile::tempdir()?;
             let home = dir.path().join("bridge");
             let files: Files = Arc::new(Mutex::new(HashMap::new()));
             // clone: Arc — 서버 작업과 시험이 같은 파일 목록을 쓴다
-            let app = Router::new().route("/dl/{name}", axum::routing::get(serve_file)).with_state(Arc::clone(&files));
+            // /latest/{이름} → 첫 번째는 /rel/v2/, 그다음부터는 /rel/v3/(없는 릴리스)로 넘겨준다 — 받는 도중 새 릴리스가 나온 흉내
+            let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let latest = axum::routing::get(move |AxPath(name): AxPath<String>| {
+                // clone: Arc — 요청마다 같은 횟수 표를 쓴다
+                let hits = Arc::clone(&hits);
+                async move {
+                    let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let tag = if n == 0 { "v2" } else { "v3" };
+                    (StatusCode::FOUND, [("location", format!("/rel/{tag}/{name}"))]).into_response()
+                }
+            });
+            let rel = axum::routing::get(|State(f): State<Files>, AxPath((tag, name)): AxPath<(String, String)>, h: HeaderMap| async move {
+                if tag != "v2" {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                serve_file(State(f), AxPath(name), h).await
+            });
+            let app = Router::new()
+                .route("/dl/{name}", axum::routing::get(serve_file))
+                .route("/latest/{name}", latest)
+                .route("/rel/{tag}/{name}", rel)
+                .with_state(Arc::clone(&files));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let port = listener.local_addr()?.port();
             tokio::spawn(async move {
@@ -189,12 +230,46 @@ mod t {
                 base: format!("http://127.0.0.1:{port}/"),
                 pk: keys.main.pk.to_base64(),
                 old: None,
+                sup: None,
             };
             let l = e.layout();
             put_exe(&l.bridge_bin(), &script("fake-bridge", "0.1.0", old_mode)?)?;
             put_exe(&l.updater_bin(), &script("fake-updater", "0.1.0", "ok")?)?;
-            e.start_old().await?;
+            if supervised {
+                e.start_supervisor().await?;
+            } else {
+                e.start_old().await?;
+            }
             Ok(e)
+        }
+
+        /// launchd KeepAlive 흉내 — bin/pes-bridge 를 띄우고, 끝나면 20ms 뒤 그때 bin 에 있는 것을 다시 띄운다
+        async fn start_supervisor(&mut self) -> Result<()> {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // clone: Arc — 관리자 스레드와 Env(Drop 에서 멈춤)가 같은 표를 쓴다
+            let s2 = Arc::clone(&stop);
+            let bin = self.layout().bridge_bin();
+            let home = self.home.to_path_buf();
+            std::thread::spawn(move || {
+                while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                    let c = std::process::Command::new(&bin)
+                        .env("PES_UPDATE_HOME", &home)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    if let Ok(mut c) = c {
+                        let _ = c.wait();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            self.sup = Some(stop);
+            let l = self.layout();
+            if running_version(&l).await.is_none() {
+                bail!("관리자가 옛 가짜 브리지를 켜지 못했어요");
+            }
+            Ok(())
         }
 
         fn layout(&self) -> Layout {
@@ -243,8 +318,9 @@ mod t {
             if o.sha_wrong {
                 bsha = hex::encode(Sha256::digest(b"other"));
             }
+            let channel = o.channel.unwrap_or("stable");
             let m = json!({
-                "schema": o.schema.unwrap_or(1), "channel": "stable", "version": ver, "released_at": "2026-11-28T00:00:00Z",
+                "schema": o.schema.unwrap_or(1), "channel": channel, "version": ver, "released_at": "2026-11-28T00:00:00Z",
                 "needs_reinstall": o.needs_reinstall, "updater_min": o.updater_min.as_deref().unwrap_or("0.1.0"), "notes_ko": "시험",
                 "artifacts": { plat: {
                     "bridge": { "file": bname, "sha256": bsha, "size": bridge.len() },
@@ -254,7 +330,7 @@ mod t {
             });
             let mut mbytes = serde_json::to_vec_pretty(&m)?;
             let kp = if o.other_key { &keys.other } else { &keys.main };
-            let comment = o.comment.unwrap_or_else(|| format!("pes-bridge {ver} stable"));
+            let comment = o.comment.unwrap_or_else(|| format!("pes-bridge {ver} {channel}"));
             let sig = minisign::sign(Some(&kp.pk), &kp.sk, std::io::Cursor::new(&mbytes), Some(&comment), None)
                 .map_err(|e| anyhow!("서명 실패: {e}"))?;
             if o.tamper {
@@ -391,6 +467,9 @@ mod t {
         expect_refused(&e, "sig_key_unknown").await?;
         e.publish(k, "0.2.0", "ok", Pub { comment: Some("pes-bridge 0.9.0 stable".into()), ..Pub::default() })?;
         expect_refused(&e, "sig_comment_mismatch").await?;
+        // 12. 서명 · 주석이 맞아도 채널이 stable 이 아니면 받지 않는다
+        e.publish(k, "0.2.0", "ok", Pub { channel: Some("beta"), ..Pub::default() })?;
+        expect_refused(&e, "channel_mismatch").await?;
         Ok(())
     }
 
@@ -498,6 +577,31 @@ mod t {
         Ok(())
     }
 
+    /// 1. launchd(KeepAlive) 아래 되돌리기 — 새 판을 끄면 관리자가 bin 을 바로 다시 띄운다. bin 에 옛 판이 먼저 들어가 있어야 옛 판이 켜진다
+    async fn u17_rollback_under_keepalive(k: &Keys) -> Result<()> {
+        let e = Env::new_with(k, "ok", true).await?;
+        e.publish(k, "0.2.0", "notready", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_SERVICE", "keepalive")], true).await?;
+        ensure(code == 1 && err.contains("not_ready"), &format!("not_ready 되돌림 아님: {code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 옛 판으로 돌아오지 않음")?;
+        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), &format!("관리자가 옛 판을 켜지 않음(새 판이 다시 켜짐): {err}"))?;
+        ensure(e.state()?["phase"] == "rolled_back", &format!("phase {}", e.state()?["phase"]))?;
+        ensure(e.bad()["0.2.0"]["reason"] == "not_ready", "bad-versions")?;
+        Ok(())
+    }
+
+    /// (리뷰 13) latest 주소는 한 번만 따라가 실제 릴리스 주소(/rel/v2/)를 정하고, 서명 · 실행 파일은 그 릴리스에서 받는다 —
+    /// 도중에 latest 가 새 릴리스(v3)로 바뀌어도 목록과 서명이 다른 릴리스에서 섞이지 않는다
+    async fn u23_latest_resolved_once(k: &Keys) -> Result<()> {
+        let mut e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        e.url = format!("{}latest/manifest.json", e.base);
+        let (code, err) = e.check().await?;
+        ensure(code == 0, &format!("{code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        Ok(())
+    }
+
     async fn u09_newer_after_bad(k: &Keys) -> Result<()> {
         let e = broken(k, "die", "not_ready").await?;
         e.publish(k, "0.3.0", "ok", Pub::default())?;
@@ -562,6 +666,12 @@ mod t {
         let o2 = update_updater(&l, &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
         ensure(matches!(o2, UpdaterOutcome::RolledBack { .. }), &format!("{o2:?}"))?;
         ensure(std::fs::read_to_string(l.updater_bin())?.contains("fake-updater 0.2.0"), "되돌린 업데이터가 0.2.0 이 아님")?;
+        // 14. 되돌리기 복사가 실패하면 실패로 돌려준다(되돌렸다고 하지 않는다)
+        cache(&e, "0.3.1", "fail_in_bin_rm_prev")?;
+        let o2b = update_updater(&l, &trust, &e.url).await;
+        ensure(matches!(&o2b, Err(f) if f.reason.code() == "swap_failed"), &format!("되돌리기 실패를 성공으로: {o2b:?}"))?;
+        // 다음 시험을 위해 bin 을 0.2.0 으로
+        put_exe(&l.updater_bin(), &script("fake-updater", "0.2.0", "ok")?)?;
         // 미리 띄우기 실패는 넣지 않는다
         cache(&e, "0.4.0", "selftest_fail")?;
         let o3 = update_updater(&l, &trust, &e.url).await;
@@ -603,11 +713,13 @@ mod t {
         };
         let prod = Trust::production().map_err(|f| anyhow!("{f}"))?;
         let r = prod.verify(&m, &String::from_utf8(s)?);
-        ensure(matches!(&r, Err(f) if f.reason.code() == "sig_key_unknown"), "운영 확인기가 시험 서명을 받음")?;
-        // 시험 키를 주지 않은 업데이터 실행도 거부
+        ensure(matches!(&r, Err(f) if matches!(f.reason.code(), "sig_key_unknown" | "no_trust_keys")), "운영 확인기가 시험 서명을 받음")?;
+        // 11. 믿는 키가 하나도 없는 빌드(시험 키를 주지 않은 실행)는 목록을 받지도 않고 no_trust_keys 로 건너뛴다 — PES 사건도 남기지 않는다
         let (code, err) = e.updater(&["check", "--now"], &[], false).await?;
-        ensure(code == 1 && err.contains("sig_key_unknown"), &format!("{code} {err}"))?;
+        ensure(code == 0 && err.contains("no_trust_keys"), &format!("{code} {err}"))?;
         ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 바뀜")?;
+        let n = e.state().map(|s| s["events"].as_array().map_or(0, Vec::len)).unwrap_or(0);
+        ensure(n == 0, &format!("키 0개인데 사건 {n}개"))?;
         Ok(())
     }
 
@@ -662,6 +774,138 @@ mod t {
         ensure(hits.is_empty(), &format!("비밀 키 꼴이 저장소에 있음: {hits:?}"))
     }
 
+    /// 2. 배포 검사 스크립트 — 시험 빌드(trust=test)나 운영 키 0개 빌드는 내보내지 않는다
+    async fn release_check_script(_k: &Keys) -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| anyhow!("저장소 뿌리"))?;
+        let sh = root.join("scripts").join("release-check.sh");
+        ensure(sh.is_file(), &format!("{} 가 없음", sh.display()))?;
+        let run = |exe: &Path| -> Result<(i32, String)> {
+            let o = std::process::Command::new("sh").arg(&sh).arg(exe).output()?;
+            Ok((o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
+        };
+        // 이 시험이 쓰는 업데이터는 test-trust 로 빌드된 것 — 거부해야 한다
+        let (c1, o1) = run(Path::new(env!("CARGO_BIN_EXE_pes-bridge-update")))?;
+        ensure(c1 != 0 && o1.contains("trust=test"), &format!("시험 빌드를 받아 줌: {c1} {o1}"))?;
+        let dir = tempfile::tempdir()?;
+        let fake = |name: &str, info: &str| -> Result<PathBuf> {
+            let p = dir.path().join(name);
+            put_exe(&p, format!("#!/bin/sh\n[ \"$1\" = --build-info ] && echo '{info}'\n").as_bytes())?;
+            Ok(p)
+        };
+        let good = fake("good", "pes-bridge-update 0.2.0 trust=production production_keys=1 platform=macos-aarch64")?;
+        let (c2, o2) = run(&good)?;
+        ensure(c2 == 0, &format!("운영 빌드를 거부함: {c2} {o2}"))?;
+        let nokey = fake("nokey", "pes-bridge-update 0.2.0 trust=production production_keys=0 platform=macos-aarch64")?;
+        let (c3, o3) = run(&nokey)?;
+        ensure(c3 != 0 && o3.contains("production_keys"), &format!("운영 키 0개를 받아 줌: {c3} {o3}"))?;
+        let silent = fake("silent", "")?;
+        let (c4, _) = run(&silent)?;
+        ensure(c4 != 0, "--build-info 가 없는 실행 파일을 받아 줌")?;
+        Ok(())
+    }
+
+    fn chmod(p: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+        Ok(())
+    }
+
+    /// 3. 교체 전 실패(prev 보관 실패) — 되돌리기를 돌리지 않는다: 오래된 prev 로 내려가지 않고, 옛 프로세스가 그대로 일을 받는다
+    async fn u18_preswap_failure(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        let pid0 = health(&l).await.map(|h| h.pid);
+        // 지난 업데이트가 남긴 오래된 prev(0.0.5) — 쓰지 못하게 막아 「옛 판 보관」을 실패시킨다
+        put_exe(&l.prev_bridge(), &script("fake-bridge", "0.0.5", "ok")?)?;
+        std::fs::write(l.prev_version(), "rust-0.0.5")?;
+        chmod(&l.prev(), 0o555)?;
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let r = e.check().await;
+        chmod(&l.prev(), 0o755)?;
+        let (code, err) = r?;
+        ensure(code == 1, &format!("실패로 끝나지 않음: {code} {err}"))?;
+        ensure(!err.contains("rollback"), &format!("교체 전 실패인데 되돌리기를 돌림: {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.1.0", &format!("bin 이 바뀜(오래된 prev 로 내려감?): {}", e.bin_version().await?))?;
+        let h = health(&l).await;
+        ensure(h.as_ref().map(|h| h.pid) == pid0, "옛 프로세스가 바뀜")?;
+        ensure(h.is_some_and(|h| !h.draining), "drain 이 풀리지 않음")?;
+        ensure(e.bad().get("0.2.0").is_none(), &format!("새 판 탓이 아닌데 bad-versions: {}", e.bad()))?;
+        Ok(())
+    }
+
+    /// 3. 되돌리기 전 prev/version.txt 가 교체 전 판과 같은지 본다 — 다르면(오래된 prev) bin 에 넣지 않는다
+    async fn u19_prev_mismatch(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        e.publish(k, "0.2.0", "die", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
+        // prev 가 교체 전 판이 아닌 것으로 바뀜(예: 오래된 prev)
+        put_exe(&l.prev_bridge(), &script("fake-bridge", "0.0.5", "ok")?)?;
+        std::fs::write(l.prev_version(), "rust-0.0.5")?;
+        let (code2, err2) = e.check().await?;
+        ensure(code2 == 1 && err2.contains("old_also_down"), &format!("{code2} {err2}"))?;
+        ensure(e.bin_version().await? != "rust-0.0.5", "오래된 prev 를 bin 에 넣음")?;
+        ensure(e.state()?["phase"] == "failed", "phase failed 아님")?;
+        Ok(())
+    }
+
+    /// 4. 교체 전 브리지가 꺼져 있었으면 건강 확인 · bad 기록을 하지 않는다(멀쩡한 판을 bad 로 적지 않게)
+    async fn u20_bridge_was_off(k: &Keys) -> Result<()> {
+        let mut e = Env::new(k, "ok").await?;
+        if let Some(p) = e.old.take() {
+            pes_update_core::proc::kill(p);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        ensure(health(&e.layout()).await.is_none(), "옛 브리지가 아직 돎")?;
+        // 새 판은 켜면 바로 죽는다 — 그래도 브리지가 꺼져 있던 컴퓨터에서는 판 탓으로 보지 않는다
+        e.publish(k, "0.2.0", "die", Pub::default())?;
+        let (code, err) = e.check().await?;
+        ensure(code == 0, &format!("{code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        ensure(e.bad().get("0.2.0").is_none(), &format!("꺼져 있었는데 bad-versions: {}", e.bad()))?;
+        ensure(e.state()?["phase"] == "done", &format!("phase {}", e.state()?["phase"]))?;
+        let ev = e.last_event()?;
+        ensure(ev["kind"] == "installed" && ev["detail"].as_str().is_some_and(|d| d.contains("꺼져")), &format!("사건 {ev}"))?;
+        Ok(())
+    }
+
+    /// 5. Windows 이름 바꾸기 둘 사이에 죽음(bin 없음 · prev 있음) 흉내 — 정리 단계가 prev 를 bin 으로 되살리고 다시 한다
+    async fn u21_bin_missing_after_crash(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
+        // bin → prev 는 됐고 staging → bin 은 못 한 상태
+        std::fs::remove_file(l.bridge_bin())?;
+        ensure(l.prev_bridge().is_file(), "prev 없음")?;
+        let (code2, err2) = e.check().await?;
+        ensure(code2 == 0, &format!("{code2} {err2}"))?;
+        ensure(l.bridge_bin().is_file(), &format!("bin 이 없음: {err2}"))?;
+        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        ensure(running_version(&l).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌지 않음")?;
+        ensure(e.state()?["phase"] == "done", "done 아님")?;
+        Ok(())
+    }
+
+    /// 6. 교체 전 브리지도 「준비됨」이 아니었으면(PES 가 컴퓨터를 막음 등) 새 판에 준비됨을 요구하지 않는다 — 켜져 살아 있으면 된다
+    async fn u22_old_was_not_ready(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "notready").await?;
+        e.publish(k, "0.2.0", "notready", Pub::default())?;
+        let (code, err) = e.check().await?;
+        ensure(code == 0, &format!("{code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        ensure(e.bad().get("0.2.0").is_none(), &format!("bad-versions: {}", e.bad()))?;
+        // 그래도 바로 죽는 판은 되돌린다
+        let e2 = Env::new(k, "notready").await?;
+        e2.publish(k, "0.2.0", "die", Pub::default())?;
+        let (code2, err2) = e2.check().await?;
+        ensure(code2 == 1 && e2.bin_version().await? == "rust-0.1.0", &format!("죽는 판을 받아 줌: {code2} {err2}"))?;
+        ensure(err2.contains("rollback ok"), &format!("옛 판(준비됨 아님)이 돌아왔는데 old_also_down: {err2}"))?;
+        Ok(())
+    }
+
     type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
 
     macro_rules! tests {
@@ -677,7 +921,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {

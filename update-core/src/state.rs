@@ -31,7 +31,7 @@ impl Phase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub at: u64,
-    /// installed · rolled_back · sig_failed · download_failed · needs_reinstall · waiting_long · updater_updated · updater_rolled_back · old_also_down
+    /// installed · rolled_back · sig_failed · download_failed · needs_reinstall · waiting_long · updater_updated · updater_rolled_back · updater_rollback_failed · old_also_down
     pub kind: String,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -54,6 +54,9 @@ pub struct UpdateState {
     pub old_pid: Option<u32>,
     /// 교체 전 알림(/mcp/live)에 붙은 계정이 있었나
     pub prev_live: bool,
+    /// 교체 전 브리지가 「준비됨」이었나 — 아니었으면(PES 가 컴퓨터를 막음 등) 새 판에도 준비됨을 요구하지 않는다
+    #[serde(default = "yes")]
+    pub prev_ready: bool,
     /// 바빠서 기다리기 시작한 때
     pub waiting_since: Option<u64>,
     /// 연달아 받기 실패한 수(3번이면 PES 알림)
@@ -70,6 +73,10 @@ pub struct UpdateState {
 
 const MAX_EVENTS: usize = 50;
 
+fn yes() -> bool {
+    true
+}
+
 impl UpdateState {
     pub fn load(l: &Layout) -> Self {
         std::fs::read(l.update_json())
@@ -83,12 +90,63 @@ impl UpdateState {
         write_atomic(&l.update_json(), &b, true)
     }
 
+    /// 브리지가 PES 로 올릴 사건을 가져가며 비운다 — 업데이터와 같은 잠금(state/update.lock)을 쥐고.
+    /// 업데이터가 돌고 있으면(잠금) Ok(None) — 다음에 가져간다. 비운 기록을 쓰지 못하면 Err(가져가지 않은 것으로).
+    pub fn take_events(l: &Layout) -> std::io::Result<Option<Vec<Event>>> {
+        let Some(_g) = crate::lock::try_lock(&l.lock_file())? else {
+            return Ok(None);
+        };
+        let mut st = Self::load(l);
+        let evs = std::mem::take(&mut st.events);
+        if !evs.is_empty() {
+            st.save(l)?;
+        }
+        Ok(Some(evs))
+    }
+
     pub fn push_event(&mut self, e: Event) {
         self.events.push(e);
         if self.events.len() > MAX_EVENTS {
             let cut = self.events.len() - MAX_EVENTS;
             self.events.drain(..cut);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: &str) -> Event {
+        Event { at: 1, kind: kind.into(), from: None, to: None, reason: None, detail: String::new(), manifest_sha256: None, ms: 0 }
+    }
+
+    /// 14. 브리지가 사건을 가져가며 비울 때 업데이터와 같은 잠금을 쥔다 — 업데이터가 쓰는 중이면 다음에
+    #[test]
+    fn take_events_holds_the_lock() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let l = Layout::new(d.path().to_path_buf());
+        let mut st = UpdateState::default();
+        st.push_event(ev("installed"));
+        st.push_event(ev("rolled_back"));
+        st.save(&l)?;
+        let g = crate::lock::try_lock(&l.lock_file())?.ok_or_else(|| anyhow::anyhow!("잠금 못 잡음"))?;
+        assert!(UpdateState::take_events(&l)?.is_none(), "업데이터가 잠금을 쥐었는데 비움");
+        assert_eq!(UpdateState::load(&l).events.len(), 2);
+        drop(g);
+        // 같은 시험 프로세스의 다른 시험이 자식을 띄우는 순간(fork ~ exec)에는 잠금 파일 서술자가 잠깐 남을 수 있다 — None 은 「다음에」라 조금 기다려 다시
+        let mut got = None;
+        for _ in 0..20 {
+            got = UpdateState::take_events(&l)?;
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let got = got.ok_or_else(|| anyhow::anyhow!("잠금이 풀렸는데 못 가져옴"))?;
+        assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["installed", "rolled_back"]);
+        assert!(UpdateState::load(&l).events.is_empty());
+        Ok(())
     }
 }
 

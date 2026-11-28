@@ -2,6 +2,7 @@
 //! - launchd: KeepAlive 가 끝난 이유와 상관없이 다시 켠다 — 업데이터는 기다리기만(빨리 켜지게 kickstart 를 한 번 부른다).
 //! - schtasks: 종료 코드 0 은 다시 켜지 않으므로 `schtasks /Run /TN "PES Bridge"` 로 직접 켠다.
 //! - direct: 업데이터가 bin/pes-bridge 를 직접 띄운다(자동 시험 · 손으로 돌릴 때).
+//! - keepalive: 다른 관리자가 끝난 브리지를 저절로 다시 켠다 — 업데이터는 아무것도 부르지 않고 기다리기만(launchd 흉내 시험).
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +10,7 @@ pub enum Service {
     Launchd,
     Schtasks,
     Direct,
+    Keepalive,
 }
 
 pub const LAUNCHD_LABEL: &str = "kr.seliq.pes-bridge";
@@ -20,6 +22,7 @@ impl Service {
             Ok("direct") => Service::Direct,
             Ok("launchd") => Service::Launchd,
             Ok("schtasks") => Service::Schtasks,
+            Ok("keepalive") => Service::Keepalive,
             _ if cfg!(windows) => Service::Schtasks,
             _ => Service::Launchd,
         }
@@ -51,6 +54,7 @@ impl Service {
                     Err(format!("schtasks /Run 실패: {}", String::from_utf8_lossy(&o.stderr).trim()))
                 }
             }
+            Service::Keepalive => Ok(()),
             Service::Direct => {
                 let mut c = std::process::Command::new(bridge)
                     .stdin(std::process::Stdio::null())

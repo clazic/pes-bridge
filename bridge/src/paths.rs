@@ -105,7 +105,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(path, bytes)?;
+    // 새 파일은 만들 때부터 0600(쓰고 나서 권한을 바꾸는 틈에 남이 읽지 못하게), 이미 있던 파일도 0600 으로
+    let mut f = pes_update_core::fsops::create_file(path, true)?;
+    std::io::Write::write_all(&mut f, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

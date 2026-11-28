@@ -49,7 +49,8 @@ pub async fn update_updater(layout: &Layout, trust: &Trust, manifest_url: &str) 
     let started = Instant::now();
     let f = Fetcher::new(manifest_url)?;
     let staged = layout.staged_updater(&to);
-    f.download_checked(&f.sibling(&p.updater.file)?, &staged, p.updater.size, &p.updater.sha256)
+    let release = f.resolve_release().await?;
+    f.download_checked(&Fetcher::sibling_of(&release, &p.updater.file)?, &staged, p.updater.size, &p.updater.sha256)
         .await?;
     // 미리 띄우기 — 판 글자 · --self-test
     let trial = async {
@@ -88,24 +89,28 @@ pub async fn update_updater(layout: &Layout, trust: &Trust, manifest_url: &str) 
         let _ = st.save(layout);
         return Ok(UpdaterOutcome::Updated { from: cur, to });
     }
-    let detail = if had_old {
+    let (detail, restored) = if had_old {
         match copy_atomic(&layout.prev_updater(), &bin) {
-            Ok(()) => "새 업데이터가 --self-test 를 통과하지 못해 옛 업데이터로 되돌렸어요".to_string(),
-            Err(e) => format!("새 업데이터가 --self-test 를 통과하지 못했고 되돌리기도 실패했어요: {e}"),
+            Ok(()) => ("새 업데이터가 --self-test 를 통과하지 못해 옛 업데이터로 되돌렸어요".to_string(), true),
+            Err(e) => (format!("새 업데이터가 --self-test 를 통과하지 못했고 되돌리기도 실패했어요: {e}"), false),
         }
     } else {
-        "새 업데이터가 --self-test 를 통과하지 못했어요(되돌릴 옛 업데이터 없음)".to_string()
+        ("새 업데이터가 --self-test 를 통과하지 못했어요(되돌릴 옛 업데이터 없음)".to_string(), false)
     };
     st.push_event(Event {
         at: crate::now(),
-        kind: "updater_rolled_back".into(),
+        kind: if restored { "updater_rolled_back" } else { "updater_rollback_failed" }.into(),
         from: Some(cur),
         to: Some(to.to_string()),
-        reason: Some(Reason::TrialFailed.code().into()),
+        reason: Some(if restored { Reason::TrialFailed } else { Reason::SwapFailed }.code().into()),
         detail: detail.to_string(),
         manifest_sha256: Some(crate::fsops::sha256_bytes(&mbytes)),
         ms,
     });
     let _ = st.save(layout);
+    if !restored {
+        // 되돌리지 못했다 — bin 의 업데이터가 --self-test 를 통과하지 못한 채다. 성공(되돌림)으로 알리지 않는다
+        return Err(Fail::new(Reason::SwapFailed, detail));
+    }
     Ok(UpdaterOutcome::RolledBack { to, detail })
 }

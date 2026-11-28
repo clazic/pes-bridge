@@ -2,6 +2,7 @@
 //! 시간마다 돌지 않는다. 붙을 때 한 번 밀린 일을 확인한다.
 use crate::log::line;
 use crate::pes::Pes;
+use pes_update_core::control::Control;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -12,7 +13,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 /// 한 번 붙어 끊길 때까지. 돌려주는 값: 다음에 붙기 전 기다릴 시간
-async fn once(pes: &Pes, machine: &str, tx: &Sender<String>) -> Result<Duration> {
+async fn once(pes: &Pes, machine: &str, tx: &Sender<String>, ctrl: &Control) -> Result<Duration> {
     let key = pes.key().await?;
     let url = format!("{}/mcp/live", pes.base.replacen("http", "ws", 1));
     let mut req = url
@@ -33,6 +34,8 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<String>) -> Result<Duration>
         .await
         .context("PES 알림에 붙지 못했어요")?;
     line(&format!("[{}] PES 알림에 붙었어요", pes.account.id));
+    // 업데이터 건강 확인의 「알림 연결」 — 끊기면 run 이 false 로 되돌린다
+    ctrl.set_live(true);
     let _ = tx.send("붙음 · 밀린 일 확인".to_string()).await;
     let (mut w, mut r) = ws.split();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -71,10 +74,12 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<String>) -> Result<Duration>
 }
 
 /// 끊기면 다시 붙는다(1초 ~ 60초, 막혔으면 10분)
-pub async fn run(pes: &Pes, machine: &str, tx: Sender<String>) {
+pub async fn run(pes: &Pes, machine: &str, tx: Sender<String>, ctrl: &Control) {
     let mut retry: u32 = 0;
     loop {
-        let wait = match once(pes, machine, &tx).await {
+        let r = once(pes, machine, &tx, ctrl).await;
+        ctrl.set_live(false);
+        let wait = match r {
             Ok(w) => {
                 retry = 0;
                 w

@@ -30,6 +30,10 @@ pub enum Reason {
     NotInstalled,
     NoResponse,
     BadManifest,
+    /// 이 빌드에 믿는 공개 키가 하나도 없음(운영 키를 아직 넣지 않음) — 받지도 않고 건너뜀
+    NoTrustKeys,
+    /// 서명은 맞는데 목록 채널이 이 업데이터가 받는 채널(stable)이 아님
+    ChannelMismatch,
 }
 
 impl Reason {
@@ -61,6 +65,8 @@ impl Reason {
             Reason::NotInstalled => "not_installed",
             Reason::NoResponse => "no_response",
             Reason::BadManifest => "bad_manifest",
+            Reason::NoTrustKeys => "no_trust_keys",
+            Reason::ChannelMismatch => "channel_mismatch",
         }
     }
 }

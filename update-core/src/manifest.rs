@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const SCHEMA: u32 = 1;
+/// 이 업데이터가 받는 채널 — 서명 주석 · 목록 본문의 채널이 이것이어야 한다
+pub const CHANNEL: &str = "stable";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {

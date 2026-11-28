@@ -196,13 +196,15 @@ pub async fn run(cfg: &Cfg, log: &Log) -> Outcome {
 }
 
 /// 목록 받기 — ETag 가 같으면(304) 저장해 둔 목록을 다시 확인해 쓴다
-async fn fetch_manifest(r: &Run<'_>, f: &Fetcher) -> Result<(Vec<u8>, String, Option<String>), Fail> {
+async fn fetch_manifest(r: &Run<'_>, f: &Fetcher) -> Result<(Vec<u8>, String, Option<String>, reqwest::Url), Fail> {
     let cfg = r.cfg;
     let l = &cfg.layout;
     let etag = std::fs::read_to_string(l.etag_file()).ok();
     let have_cache = l.manifest_cache().is_file() && l.manifest_sig_cache().is_file();
+    // latest 를 한 번만 따라가 실제 릴리스 주소를 정한다(13) — 서명 · 실행 파일도 이 릴리스에서
+    let release = f.resolve_release().await?;
     let got = f
-        .get_small(&f.manifest_url, MANIFEST_MAX, etag.as_deref().filter(|_| have_cache))
+        .get_small(&release, MANIFEST_MAX, etag.as_deref().filter(|_| have_cache))
         .await?;
     match got {
         Got::NotModified => {
@@ -210,16 +212,16 @@ async fn fetch_manifest(r: &Run<'_>, f: &Fetcher) -> Result<(Vec<u8>, String, Op
                 .map_err(|e| Fail::new(Reason::Net, format!("저장한 목록을 읽지 못했어요: {e}")))?;
             let s = std::fs::read_to_string(l.manifest_sig_cache())
                 .map_err(|e| Fail::new(Reason::Net, format!("저장한 서명을 읽지 못했어요: {e}")))?;
-            Ok((m, s, etag))
+            Ok((m, s, etag, release))
         }
         Got::Body(m, tag) => {
-            let su = f.sibling("manifest.json.minisig")?;
+            let su = Fetcher::sibling_of(&release, "manifest.json.minisig")?;
             let s = match f.get_small(&su, SIG_MAX, None).await? {
                 Got::Body(b, _) => String::from_utf8(b)
                     .map_err(|_| Fail::new(Reason::SigBad, "서명 파일이 글자가 아니에요"))?,
                 Got::NotModified => return Err(Fail::new(Reason::Net, "서명 파일을 받지 못했어요(304)")),
             };
-            Ok((m, s, tag))
+            Ok((m, s, tag, release))
         }
     }
 }
@@ -228,8 +230,14 @@ async fn check(r: &mut Run<'_>) -> Result<Outcome, Fail> {
     let cfg = r.cfg;
     let l = &cfg.layout;
     let trust = Trust::for_build()?;
+    if trust.key_count() == 0 {
+        // 운영 키를 아직 넣지 않은 빌드 — 어떤 목록도 믿을 수 없으니 받지도 않는다. 고장이 아니라 PES 사건은 남기지 않는다
+        let d = "이 빌드에는 믿는 공개 키가 없어요(운영 키를 넣기 전) — 업데이트를 건너뛰어요";
+        r.step("check", "skip", Some(Reason::NoTrustKeys), d);
+        return Ok(Outcome::skip(Reason::NoTrustKeys, d));
+    }
     let fetcher = Fetcher::new(&r.cfg.url)?;
-    let (mbytes, sig, etag) = fetch_manifest(r, &fetcher).await?;
+    let (mbytes, sig, etag, release) = fetch_manifest(r, &fetcher).await?;
     let msha = sha256_bytes(&mbytes);
     let verified = match trust.verify(&mbytes, &sig) {
         Ok(v) => v,
@@ -237,7 +245,7 @@ async fn check(r: &mut Run<'_>) -> Result<Outcome, Fail> {
             // 서명이 틀리면 설치하지 않는다. 받아 둔 것도 다시 쓰지 않는다(다음 확인에서 처음부터).
             let _ = std::fs::remove_dir_all(l.staging());
             let _ = std::fs::remove_file(l.etag_file());
-            if matches!(f.reason, Reason::SigBad | Reason::SigKeyUnknown | Reason::SigCommentMismatch) {
+            if matches!(f.reason, Reason::SigBad | Reason::SigKeyUnknown | Reason::SigCommentMismatch | Reason::ChannelMismatch) {
                 r.event("sig_failed", Some(f.reason), &f.detail, Some(&msha));
                 r.save();
             }
@@ -303,7 +311,7 @@ async fn check(r: &mut Run<'_>) -> Result<Outcome, Fail> {
         .map(|(h, n)| n == p.bridge.size && h.eq_ignore_ascii_case(&p.bridge.sha256))
         .unwrap_or(false);
     if !reuse {
-        let u = fetcher.sibling(&p.bridge.file)?;
+        let u = Fetcher::sibling_of(&release, &p.bridge.file)?;
         if let Err(f) = fetcher.download_checked(&u, &staged, p.bridge.size, &p.bridge.sha256).await {
             r.st.download_failures += 1;
             if r.st.download_failures == 3 {
@@ -348,11 +356,13 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
     let cl = client(l);
     let mut old_pid = None;
     let mut prev_live = false;
+    let mut prev_ready = true;
     if let Some(c) = &cl {
         match c.health().await {
             Ok(h) => {
                 old_pid = Some(h.pid);
                 prev_live = h.live_connected;
+                prev_ready = h.state == "ready";
             }
             Err(_) if pid_alive(c.info.pid) => {
                 // 켜져 있는데 답이 없으면 일하는 중일 수 있다 — 바꾸지 않는다
@@ -391,15 +401,35 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
     crash_hook("draining");
     r.st.old_pid = old_pid;
     r.st.prev_live = prev_live;
+    r.st.prev_ready = prev_ready;
     r.st.waiting_since = None;
     r.st.waiting_noted = false;
     r.set_phase(Phase::Swapped);
-    if let Err(f) = replace_bridge(r, &to, cl.as_ref(), old_pid).await {
-        r.step("swap", "fail", Some(f.reason), &f.detail);
-        // 바꾼 것을 되돌리고 옛 판을 켠다
-        return rollback(r, f, msha).await;
+    if let Err(SwapErr { pre, fail }) = replace_bridge(r, &to, cl.as_ref(), old_pid).await {
+        r.step("swap", "fail", Some(fail.reason), &fail.detail);
+        if !pre {
+            // bin 이 새 판이거나 비었다 — 되돌리고 옛 판을 켠다
+            return rollback(r, fail, msha).await;
+        }
+        // 교체 전 실패 — bin 은 옛 판 그대로. 되돌리기(prev 넣기)를 하지 않는다: prev 는 지난 업데이트의 더 오래된 판일 수 있다
+        if let Some(c) = &cl {
+            let _ = c.undrain().await;
+        }
+        if cfg!(windows) && old_pid.is_some() {
+            // Windows 는 이름 바꾸기 전에 옛 판을 끝냈다 — 다시 켠다
+            if let Err(e) = r.cfg.service.start(&l.bridge_bin()) {
+                r.step("swap", "fail", Some(Reason::SwapFailed), &e);
+            }
+        }
+        r.st.reason = Some(fail.reason.code().into());
+        r.st.detail = Some(format!("교체 전에 실패해 옛 판을 그대로 둬요 — {}", fail.detail));
+        r.set_phase(Phase::Failed);
+        return Outcome::fail(fail);
     }
     crash_hook("swapped");
+    if old_pid.is_none() {
+        return installed_while_off(r, msha);
+    }
     if let Err(e) = r.cfg.service.start(&l.bridge_bin()) {
         r.step("swap", "fail", Some(Reason::SwapFailed), &e);
     }
@@ -408,34 +438,52 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
     finish(r, msha).await
 }
 
-/// 실행 파일 교체(설계 5-3). 유닉스: 옛 판 보관 → 이름 바꾸기 → 끝내기. Windows: 끝내기 → 이름 바꾸기 둘.
-async fn replace_bridge(r: &mut Run<'_>, to: &str, cl: Option<&Client>, old_pid: Option<u32>) -> Result<(), Fail> {
+/// 교체 실패 — pre: bin 은 그대로 옛 판(되돌리기를 돌리지 않는다)
+struct SwapErr {
+    pre: bool,
+    fail: Fail,
+}
+
+/// 실행 파일 교체(설계 5-3). 유닉스: 옛 판 보관 → prev/version.txt → 이름 바꾸기 → 끝내기. Windows: prev/version.txt → 끝내기 → 이름 바꾸기 둘.
+async fn replace_bridge(r: &mut Run<'_>, to: &str, cl: Option<&Client>, old_pid: Option<u32>) -> Result<(), SwapErr> {
     let cfg = r.cfg;
     let l = &cfg.layout;
     let bin = l.bridge_bin();
     let staged = l.staged_bridge(to);
     let from = r.st.from.as_deref().unwrap_or_default().to_string();
-    let swapf = |e: std::io::Error, what: &str| Fail::new(io_reason(&e), format!("{what}: {e}"));
+    let pre = |e: std::io::Error, what: &str| SwapErr { pre: true, fail: Fail::new(io_reason(&e), format!("{what}: {e}")) };
     if cfg!(windows) {
-        stop_bridge(cl, old_pid).await;
-        rename_retry(&bin, &l.prev_bridge()).map_err(|e| swapf(e, "옛 판을 prev 로 옮기지 못했어요"))?;
+        write_atomic(&l.prev_version(), from.as_bytes(), false).map_err(|e| pre(e, "prev/version.txt 를 쓰지 못했어요"))?;
+        stop_bridge(l, cl, old_pid).await;
+        rename_retry(&bin, &l.prev_bridge()).map_err(|e| pre(e, "옛 판을 prev 로 옮기지 못했어요"))?;
         if let Err(e) = rename_retry(&staged, &bin) {
-            let _ = rename_retry(&l.prev_bridge(), &bin);
-            return Err(swapf(e, "새 판을 넣지 못했어요"));
+            // 옛 판을 bin 으로 되돌린다 — 되면 교체 전과 같다
+            return Err(match rename_retry(&l.prev_bridge(), &bin) {
+                Ok(()) => pre(e, "새 판을 넣지 못했어요"),
+                Err(e2) => SwapErr {
+                    pre: false,
+                    fail: Fail::new(io_reason(&e), format!("새 판을 넣지 못했고 옛 판도 bin 으로 되돌리지 못했어요: {e} · {e2}")),
+                },
+            });
         }
     } else {
-        copy_atomic(&bin, &l.prev_bridge()).map_err(|e| swapf(e, "옛 판을 prev 에 보관하지 못했어요"))?;
-        rename_retry(&staged, &bin).map_err(|e| swapf(e, "새 판을 넣지 못했어요"))?;
+        copy_atomic(&bin, &l.prev_bridge()).map_err(|e| pre(e, "옛 판을 prev 에 보관하지 못했어요"))?;
+        write_atomic(&l.prev_version(), from.as_bytes(), false).map_err(|e| pre(e, "prev/version.txt 를 쓰지 못했어요"))?;
+        rename_retry(&staged, &bin).map_err(|e| pre(e, "새 판을 넣지 못했어요"))?;
         // 돌고 있는 옛 프로세스는 옛 파일을 그대로 쓴다 — 이제 끝내면 서비스 관리자가 새 판을 켠다
-        stop_bridge(cl, old_pid).await;
+        stop_bridge(l, cl, old_pid).await;
     }
-    let _ = write_atomic(&l.prev_version(), from.as_bytes(), false);
     r.step("swap", "ok", None, "실행 파일을 바꿨어요(옛 판은 prev/)");
     Ok(())
 }
 
-/// 브리지를 끝낸다 — drain 중이면 /control/exit, 30초 안에 안 끝나면 프로세스를 끝낸다
-async fn stop_bridge(cl: Option<&Client>, pid: Option<u32>) {
+/// 끄려는 pid 가 control.json 을 쓴 브리지 프로세스인가(실행 경로가 설치 폴더 bin/ · control.json 보다 먼저 켜짐)
+fn ours(l: &Layout, info: &control::ControlInfo, pid: u32) -> bool {
+    pes_update_core::proc::same_process(pid, &l.bin().to_string_lossy(), info.started_at)
+}
+
+/// 브리지를 끝낸다 — drain 중이면 /control/exit, 30초 안에 안 끝나면 프로세스를 끝낸다(control.json 을 쓴 그 프로세스일 때만)
+async fn stop_bridge(l: &Layout, cl: Option<&Client>, pid: Option<u32>) {
     let Some(pid) = pid else { return };
     if let Some(c) = cl {
         let _ = c.exit().await;
@@ -451,7 +499,10 @@ async fn stop_bridge(cl: Option<&Client>, pid: Option<u32>) {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    kill(pid);
+    match cl {
+        Some(c) if ours(l, &c.info, pid) => kill(pid),
+        _ => return,
+    }
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
@@ -465,17 +516,31 @@ async fn stop_current(l: &Layout, keep_pid: Option<u32>) {
     match c.health().await {
         Ok(h) => {
             let _ = c.drain(60).await;
-            stop_bridge(Some(&c), Some(h.pid)).await;
+            stop_bridge(l, Some(&c), Some(h.pid)).await;
         }
-        Err(_) if pid_alive(pid) => kill(pid),
+        Err(_) if pid_alive(pid) && ours(l, &c.info, pid) => kill(pid),
         Err(_) => {}
     }
+}
+
+/// 교체 전 브리지가 꺼져 있었다 — 켜지 않고, 건강 확인 · bad 기록도 하지 않는다(새 판 탓인지 알 수 없다).
+/// 다음에 브리지가 켜지면 새 판이 돈다.
+fn installed_while_off(r: &mut Run<'_>, msha: &str) -> Outcome {
+    let to = r.st.to.as_deref().unwrap_or_default().to_string();
+    let _ = std::fs::remove_dir_all(r.l().staging());
+    let note = " (교체 전 브리지가 꺼져 있어 켜지 않았고 건강 확인도 하지 않았어요)";
+    r.event("installed", None, &format!("새 판으로 바꿨어요{note}"), Some(msha));
+    r.st.reason = None;
+    r.st.detail = Some(format!("{to} 설치{note}"));
+    r.set_phase(Phase::Done);
+    r.step("health", "skip", None, &format!("새 판 {to} 설치{note}"));
+    Outcome::ok(format!("{to} 설치{note}"))
 }
 
 /// 7. 건강 확인 → 성공이면 done, 아니면 되돌리기
 async fn finish(r: &mut Run<'_>, msha: &str) -> Outcome {
     let to = r.st.to.as_deref().unwrap_or_default().to_string();
-    match health_check(r, &to, r.st.old_pid, r.st.prev_live).await {
+    match health_check(r, &to, r.st.old_pid, r.st.prev_live, r.st.prev_ready).await {
         Ok(note) => {
             let cfg = r.cfg;
     let l = &cfg.layout;
@@ -494,8 +559,9 @@ async fn finish(r: &mut Run<'_>, msha: &str) -> Outcome {
     }
 }
 
-/// 준비(ready 안에 새 pid · 판 · ready) → 안정(stable 동안 같은 pid 로 ready) → 연결(전에 붙어 있었으면 새 판도)
-async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bool) -> Result<String, Fail> {
+/// 준비(ready 안에 새 pid · 판 · ready) → 안정(stable 동안 같은 pid 로 ready) → 연결(전에 붙어 있었으면 새 판도).
+/// 교체 전 판도 준비됨이 아니었으면(prev_ready=false — PES 가 컴퓨터를 막음 등) 준비됨 대신 「새 pid · 판이 맞고 살아 있음」만 본다.
+async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bool, prev_ready: bool) -> Result<String, Fail> {
     let cfg = r.cfg;
     let l = &cfg.layout;
     let want = version::parse(to);
@@ -511,7 +577,7 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
             if version::parse(&h.version) != want {
                 return Err(Fail::new(Reason::WrongVersion, format!("새 프로세스의 판이 「{}」 — {to} 가 아니에요", h.version)));
             }
-            if h.state == "ready" {
+            if h.state == "ready" || !prev_ready {
                 break h.pid;
             }
         }
@@ -533,13 +599,16 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
             _ => None,
         };
         match h {
-            Some(h) if h.pid == pid && h.state == "ready" => live_seen |= h.live_connected,
+            Some(h) if h.pid == pid && (h.state == "ready" || !prev_ready) => live_seen |= h.live_connected,
             Some(h) if h.pid == pid => {
                 return Err(Fail::new(Reason::NotReady, format!("안정 확인 중 상태가 「{}」 로 바뀌었어요", h.state)));
             }
             _ => return Err(Fail::new(Reason::Crashed, "안정 확인 중 새 판이 죽었어요")),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if !prev_ready {
+        return Ok(" (교체 전 판도 「준비됨」이 아니어서 켜져 살아 있는지만 확인했어요)".to_string());
     }
     if prev_live && !live_seen {
         if pes_reachable(&r.cfg.pes_base).await {
@@ -563,15 +632,25 @@ async fn rollback(r: &mut Run<'_>, why: Fail, msha: &str) -> Outcome {
     let l = &cfg.layout;
     let to = r.st.to.as_deref().unwrap_or_default().to_string();
     let from = r.st.from.as_deref().unwrap_or_default().to_string();
-    stop_current(l, None).await;
     let prev = l.prev_bridge();
+    let bin = l.bridge_bin();
+    // 유닉스: 옛 판을 먼저 bin 에 넣고(이름 바꾸기 — 돌고 있는 새 판은 옛 파일을 그대로 쓴다) 그다음 새 판을 끈다.
+    // 먼저 끄면 launchd(KeepAlive)가 bin 에 남은 새 판을 바로 다시 켠다. Windows 는 돌고 있는 파일을 바꿀 수 없어 먼저 끈다.
+    let prev_ver = std::fs::read_to_string(l.prev_version()).unwrap_or_default();
+    let prev_ok = version::parse(prev_ver.trim()).is_some() && version::parse(prev_ver.trim()) == version::parse(&from);
     let restored = if !prev.is_file() {
+        stop_current(l, None).await;
         Err("되돌릴 옛 판(prev/)이 없어요".to_string())
+    } else if !prev_ok {
+        // prev 가 교체 전 판이 아니다(지난 업데이트의 더 오래된 판 등) — bin 에 넣지 않는다
+        Err(format!("prev/ 의 판 「{}」 이 교체 전 판 {from} 과 달라 되돌리지 않아요", prev_ver.trim()))
+    } else if cfg!(windows) {
+        stop_current(l, None).await;
+        rename_retry(&prev, &bin).map_err(|e| format!("옛 판을 bin 으로 되돌리지 못했어요: {e}"))
     } else {
-        let bin = l.bridge_bin();
-        // 새 판이 bin 에 있으면 prev 의 옛 판을 새 파일로 넣는다(Windows 는 이미 멈췄다)
-        let staged_back = if cfg!(windows) { rename_retry(&prev, &bin) } else { copy_atomic(&prev, &bin) };
-        staged_back.map_err(|e| format!("옛 판을 bin 으로 되돌리지 못했어요: {e}"))
+        let r = copy_atomic(&prev, &bin).map_err(|e| format!("옛 판을 bin 으로 되돌리지 못했어요: {e}"));
+        stop_current(l, None).await;
+        r
     };
     r.mark_bad(&to, why.reason, &why.detail);
     let _ = std::fs::remove_dir_all(l.staging());
@@ -613,7 +692,7 @@ async fn wait_ready(r: &Run<'_>, ver: &str) -> bool {
     while Instant::now() < until {
         if let Some(c) = client(r.l())
             && let Ok(h) = c.health().await
-            && h.state == "ready"
+            && (h.state == "ready" || !r.st.prev_ready)
             && version::parse(&h.version) == want
         {
             return true;
@@ -640,6 +719,29 @@ async fn recover(r: &mut Run<'_>) -> Option<Outcome> {
         }
         Phase::Swapped | Phase::HealthWait => {
             let to = r.st.to.as_deref().unwrap_or_default().to_string();
+            if !l.bridge_bin().is_file() && l.prev_bridge().is_file() {
+                // Windows 이름 바꾸기 둘(bin → prev, staging → bin) 사이에 죽었다 — 옛 판을 bin 으로 되살리고 켠 뒤 처음부터
+                let back = if cfg!(windows) { rename_retry(&l.prev_bridge(), &l.bridge_bin()) } else { copy_atomic(&l.prev_bridge(), &l.bridge_bin()) };
+                if let Err(e) = back {
+                    let d = format!("bin 이 비었는데 prev 의 옛 판을 되살리지 못했어요: {e}");
+                    r.st.reason = Some(Reason::OldAlsoDown.code().into());
+                    r.st.detail = Some(d.to_string());
+                    r.event("old_also_down", Some(Reason::OldAlsoDown), &d, Some(&msha));
+                    r.set_phase(Phase::Failed);
+                    r.step("recover", "fail", Some(Reason::OldAlsoDown), &d);
+                    return Some(Outcome::fail(Fail::new(Reason::OldAlsoDown, d)));
+                }
+                r.step("recover", "ok", None, "bin 이 비어 있어 prev 의 옛 판을 되살렸어요");
+                if r.st.old_pid.is_some() {
+                    if let Err(e) = r.cfg.service.start(&l.bridge_bin()) {
+                        r.step("recover", "fail", Some(Reason::SwapFailed), &e);
+                    }
+                    let from = r.st.from.as_deref().unwrap_or_default().to_string();
+                    let _ = wait_ready(r, &from).await;
+                }
+                r.set_phase(Phase::Staged);
+                return None;
+            }
             let bin_ver = installed_version(l).await;
             if bin_ver.as_deref().and_then(version::parse) != version::parse(&to) {
                 // 이름 바꾸기 전에 멈췄다 — bin 은 옛 판. 처음부터 다시 한다
@@ -648,6 +750,9 @@ async fn recover(r: &mut Run<'_>) -> Option<Outcome> {
                 }
                 r.set_phase(Phase::Staged);
                 return None;
+            }
+            if r.st.old_pid.is_none() {
+                return Some(installed_while_off(r, &msha));
             }
             // bin 은 새 판 — 옛 프로세스가 아직 돌면 끝내고, 아무것도 안 돌면 켠다
             let running = match client(l) {
@@ -661,7 +766,7 @@ async fn recover(r: &mut Run<'_>) -> Option<Outcome> {
                         if let Ok(DrainResult::Busy(_)) = c.drain(600).await {
                             return Some(Outcome::wait(Reason::Busy, "교체 도중이지만 옛 프로세스가 일하는 중 — 쉬면 마저 바꿔요"));
                         }
-                        stop_bridge(Some(&c), Some(h.pid)).await;
+                        stop_bridge(l, Some(&c), Some(h.pid)).await;
                     }
                     let _ = r.cfg.service.start(&l.bridge_bin());
                 }
