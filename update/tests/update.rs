@@ -395,6 +395,7 @@ mod t {
 
         async fn updater(&self, args: &[&str], extra: &[(&str, &str)], with_key: bool) -> Result<(i32, String)> {
             let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge-update"));
+            c.kill_on_drop(true);
             c.args(args)
                 .env("PES_UPDATE_HOME", &self.home)
                 .env("PES_UPDATE_URL", &self.url)
@@ -1056,6 +1057,23 @@ mod t {
         Ok(())
     }
 
+    /// (재검수 5 · ticket-23 3번 짝) 브리지가 쓴 「지금 확인」 표시(run/check-now)가 있으면 업데이터는 흩기(0~300초) 없이 바로 확인하고 표시를 지운다
+    async fn u28_check_now_marker(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        let l = e.layout();
+        e.publish(k, "0.2.0", "ok", Pub::default())?;
+        let mark = l.run().join("check-now");
+        std::fs::write(&mark, b"")?;
+        // --now 없이(launchd 가 깨운 것처럼) — 표시가 없으면 흩기를 탄다
+        let r = tokio::time::timeout(Duration::from_secs(40), e.updater(&["check"], &[], true)).await;
+        let (code, err) = r.map_err(|_| anyhow!("40초 안에 끝나지 않음 — 표시를 보고도 흩기를 탐"))??;
+        ensure(code == 0, &format!("{code} {err}"))?;
+        ensure(!mark.exists(), "확인한 뒤에도 표시가 남음")?;
+        ensure(e.bin_version().await? == "rust-0.2.0", "바로 확인하지 않음")?;
+        ensure(l.check_now() == mark, "update-core Layout::check_now 가 run/check-now 가 아님")?;
+        Ok(())
+    }
+
     type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
 
     macro_rules! tests {
@@ -1071,7 +1089,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u28_check_now_marker, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {

@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 pub const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
+/// 「지금 확인」 표시 파일 이름(run/ 안). 브리지(ticket-23 bridge/src/updater.rs 의 같은 이름 상수 CHECK_NOW · check_now())가 쓰고,
+/// 업데이터가 있으면 흩기 없이 바로 확인하고 지운다. 합칠 때 브리지 쪽이 이 상수를 쓰게 한 곳으로 모은다.
+pub const CHECK_NOW: &str = "check-now";
+
 pub struct Layout {
     pub root: PathBuf,
 }
@@ -84,6 +88,10 @@ impl Layout {
     }
     pub fn control_json(&self) -> PathBuf {
         self.run().join("control.json")
+    }
+    /// 「지금 확인」 표시: 설치 폴더/run/check-now (macOS ~/.pes/bridge/run/check-now, Windows %USERPROFILE%\.pes\bridge\run\check-now)
+    pub fn check_now(&self) -> PathBuf {
+        self.run().join(CHECK_NOW)
     }
 
     /// 업데이터 로그 — PES_UPDATE_LOG, macOS ~/Library/Logs, Windows %LOCALAPPDATA%\\pes-bridge, 그 밖 state/

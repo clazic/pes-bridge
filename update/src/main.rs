@@ -67,7 +67,18 @@ async fn main() -> ExitCode {
         log.write("check", "skip", None, None, None, "PES_BRIDGE_NO_UPDATE=1 — 업데이트를 하지 않아요. 판이 낮아지면 PES 가 일을 주지 않을 수 있어요", 0);
         return ExitCode::SUCCESS;
     }
-    let now = flag("--now") || std::env::args().nth(1).as_deref() == Some("apply");
+    let mut now = flag("--now") || std::env::args().nth(1).as_deref() == Some("apply");
+    // 브리지가 「지금 확인」 표시(run/check-now)를 썼으면 흩기 없이 바로 확인하고 지운다(ticket-23 의 update_required 「지금 확인」).
+    // 먼저 지운다 — 확인하는 동안 브리지가 다시 쓰면 다음 실행이 또 바로 확인한다
+    let mark = cfg.layout.check_now();
+    if mark.exists() {
+        now = true;
+        let d = match std::fs::remove_file(&mark) {
+            Ok(()) => "「지금 확인」 표시가 있어 흩기 없이 바로 확인해요".to_string(),
+            Err(e) => format!("「지금 확인」 표시가 있어 바로 확인해요(표시를 지우지 못했어요: {e})"),
+        };
+        log.write("check", "ok", None, None, None, &d, 0);
+    }
     if !now {
         // 새 판 발표 직후 모든 PC 가 한꺼번에 받지 않게 0~5분 흩는다(설계 4-2)
         let s = rand::random::<u64>() % 300;
