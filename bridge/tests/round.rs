@@ -1234,6 +1234,38 @@ async fn add_account_with(e: &Env, code: &str, port: u16, wrong_first: bool) -> 
     Ok((st.success(), all))
 }
 
+/// --list · --remove 는 토큰을 갱신하지 않는다 — 갱신하면 PES 가 예전 토큰을 끊어 켜져 있는 브리지의 AI 실행이 401 로 끊긴다(FIX-t23-t24-2 ticket-23 2)
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_commands_do_not_refresh_tokens() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    let a1 = accounts(&e).join("a1");
+    std::fs::remove_file(a1.join("key"))?;
+    // 만료 한 시간 전 — 상시 실행이라면 갱신할 때
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let tok = json!({ "client_id": "cid-test", "access": OAUTH_7, "refresh": "r-test", "exp": now + 3_600_000 }).to_string();
+    std::fs::write(a1.join("token.json"), &tok)?;
+    let (ok, out) = cmd(&e, &["--list"]).await?;
+    assert!(ok && out.contains("a1  t22@example.com"), "{out}");
+    let (ok, out) = cmd(&e, &["--remove", "nobody@example.com"]).await?;
+    assert!(!ok, "{out}");
+    let hits = lock(&e.st)
+        .paths
+        .iter()
+        .filter(|p| p.as_str() == "/oauth/token")
+        .count();
+    assert_eq!(hits, 0, "CLI 는 토큰을 갱신하지 않아요");
+    assert_eq!(std::fs::read_to_string(a1.join("token.json"))?, tok);
+    // 이미 만료된 토큰 — 갱신하지 않고 「만료」로 보인다(켜져 있는 브리지가 갱신한다)
+    let tok = json!({ "client_id": "cid-test", "access": OAUTH_7, "refresh": "r-test", "exp": now - 1000 }).to_string();
+    std::fs::write(a1.join("token.json"), &tok)?;
+    let (ok, out) = cmd(&e, &["--list"]).await?;
+    assert!(ok && out.contains("a1  (토큰 만료"), "{out}");
+    assert!(!lock(&e.st).paths.iter().any(|p| p == "/oauth/token"));
+    Ok(())
+}
+
 /// 여러 계정: 예전 한 계정 설치를 옮겨 오고 · 붙이고(OAuth) · 같은 사람은 하나로 · 목록 · 떼기
 #[tokio::test(flavor = "multi_thread")]
 async fn accounts_add_list_remove() -> R<()> {

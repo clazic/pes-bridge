@@ -246,6 +246,19 @@ impl Account {
         self.key_locked(http, base, &st).await
     }
 
+    /// 갱신하지 않고 읽기만 하는 키 — CLI(--list · --remove · --add)용. 다른 프로세스(켜져 있는 브리지)가 이 토큰으로
+    /// AI 를 돌리는 중일 수 있어, 여기서 갱신하면 PES 가 그 토큰을 끊는다. 만료됐거나 토큰이 없으면 None(갱신은 상시 실행이 한다)
+    pub fn stored_key(&self) -> Option<String> {
+        if let Some(k) = self.file_key() {
+            return Some(k);
+        }
+        let raw = std::fs::read_to_string(self.dir.join("token.json")).ok()?;
+        let tok: Value = serde_json::from_str(&raw).ok()?;
+        let access = tok.get("access").and_then(Value::as_str)?;
+        let exp = tok.get("exp").and_then(Value::as_f64).unwrap_or(0.0);
+        (!access.is_empty() && exp > now_ms() as f64).then(|| access.to_string())
+    }
+
     /// AI 실행에 넘길 키와 표 — 표가 살아 있는 동안 다른 곳은 만료 전까지 갱신하지 않는다
     pub async fn key_leased(&self, http: &reqwest::Client, base: &str) -> Result<(String, Lease)> {
         if let Some(k) = self.file_key() {

@@ -118,12 +118,13 @@ async fn list(paths: &paths::Paths, base: &str) -> Result<ExitCode> {
     }
     for id in ids {
         let a = account::open(paths, &id);
-        let (key, me) = match a.key(&http, base).await {
-            Ok(k) => {
+        // 갱신하지 않는다 — 켜져 있는 브리지가 이 토큰으로 AI 를 돌리는 중일 수 있다(갱신하면 PES 가 끊는다)
+        let (key, me) = match a.stored_key() {
+            Some(k) => {
                 let me = account::who(&http, base, &k).await;
                 (true, me)
             }
-            Err(_) => (false, None),
+            None => (false, None),
         };
         let shown = match &me {
             Some(m) => m
@@ -132,7 +133,8 @@ async fn list(paths: &paths::Paths, base: &str) -> Result<ExitCode> {
                 .unwrap_or("(이메일 없음)")
                 .to_string(),
             None if key => "(누구인지 확인하지 못함)".to_string(),
-            None => "(토큰 만료 — 다시 붙여야 해요)".to_string(),
+            None => "(토큰 만료 — 켜져 있는 PES 브리지가 갱신해요. 안 되면 다시 붙여야 해요)"
+                .to_string(),
         };
         let blocked = me
             .as_ref()
@@ -165,8 +167,11 @@ async fn add(paths: &paths::Paths, base: &str) -> Result<ExitCode> {
         }
         return Ok(ExitCode::from(1));
     }
-    let key = account::open(paths, &id).key(&http, base).await?;
-    let me = account::who(&http, base, &key).await;
+    // 막 받은 토큰 — 갱신할 일이 없으니 읽기만 한다
+    let me = match account::open(paths, &id).stored_key() {
+        Some(key) => account::who(&http, base, &key).await,
+        None => None,
+    };
     let mut same: Vec<String> = Vec::new();
     if let Some(m) = &me {
         account::save_me(&dir, m)?;
@@ -218,7 +223,7 @@ async fn remove(paths: &paths::Paths, base: &str) -> Result<ExitCode> {
         if id.is_none() {
             let http = http()?;
             for x in &ids {
-                if let Ok(k) = account::open(paths, x).key(&http, base).await
+                if let Some(k) = account::open(paths, x).stored_key()
                     && account::who(&http, base, &k)
                         .await
                         .and_then(|m| m.get("email").and_then(Value::as_str).map(str::to_string))
