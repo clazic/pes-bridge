@@ -51,8 +51,17 @@ function Stop-Bridge {
 # 실행 파일 넣기: 같은 폴더 임시 이름 → 이름 바꾸기
 function Put-Bin($src, $name) {
   $tmp = Join-Path $Bin ".$name.new"
-  Copy-Item $src $tmp -Force
-  Move-Item $tmp (Join-Path $Bin $name) -Force
+  Copy-Item $src $tmp -Force -ErrorAction Stop
+  Move-Item $tmp (Join-Path $Bin $name) -Force -ErrorAction Stop
+}
+# 1단계에서 옛 판을 끈 뒤 설치가 멈출 때(바꾸기 실패 · 2 · 3단계 실패) 꺼 둔 판을 다시 켠다 — 작업 스케줄러(「PES Bridge」 · 옛 「PES Worker」), 없으면 run.vbs
+function Start-OldBridge {
+  foreach ($t in @("PES Bridge", "PES Worker")) {
+    if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Warn "옛 판을 다시 켰어요: 작업 「$t」"; return }
+  }
+  $v = Join-Path $Dest "run.vbs"
+  if (Test-Path $v) { Start-Process wscript.exe -ArgumentList "`"$v`""; Warn "옛 판을 다시 켰어요: $v"; return }
+  Warn "다시 켤 옛 판을 찾지 못했어요 — 설치 명령을 다시 실행해 주세요"
 }
 
 & {
@@ -74,15 +83,16 @@ Copy-Item -Path (Join-Path $src "setup\*") -Destination $Setup -Recurse -Force
 Copy-Item -Path (Join-Path $src "pes-scripts\bootstrap.ps1") -Destination $Setup -Force
 if ($tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 if (-not (Test-Path (Join-Path $Setup "tools.ps1"))) { Fail "setup\tools.ps1 이 없어요 ($Setup)"; Stop-Install; return }
-Stop-Bridge
-if ($env:PES_BRIDGE_BIN) {
-  Put-Bin $env:PES_BRIDGE_BIN "pes-bridge.exe"
-  if ($env:PES_BRIDGE_UPDATE_BIN) { Put-Bin $env:PES_BRIDGE_UPDATE_BIN "pes-bridge-update.exe" }
-} else {
-  $plat = "windows-x86_64"  # Windows ARM 은 x64 에뮬레이션으로 돈다
-  $rel = "https://github.com/$Repo/releases/latest/download"
-  $dl = Join-Path $env:TEMP "pes-bridge-dl-$(Get-Random)"; New-Item -ItemType Directory -Force -Path $dl | Out-Null
-  try {
+# 받기 · SHA-256 · 크기 · --version 확인을 임시 폴더에서 모두 마친 뒤에만 돌던 판을 끄고 바꾼다 —
+# 하나라도 실패하면 아무것도 끄지 않아 옛 판(옛 Node 판 · 앞 Rust 판)이 계속 돈다. 바꾸다 실패하면 옛 실행 파일을 되돌리고 옛 판을 다시 켠다
+$dl = Join-Path $env:TEMP "pes-bridge-dl-$(Get-Random)"; New-Item -ItemType Directory -Force -Path $dl | Out-Null
+try {
+  if ($env:PES_BRIDGE_BIN) {
+    Copy-Item $env:PES_BRIDGE_BIN (Join-Path $dl "pes-bridge.exe") -Force -ErrorAction Stop
+    if ($env:PES_BRIDGE_UPDATE_BIN) { Copy-Item $env:PES_BRIDGE_UPDATE_BIN (Join-Path $dl "pes-bridge-update.exe") -Force -ErrorAction Stop }
+  } else {
+    $plat = "windows-x86_64"  # Windows ARM 은 x64 에뮬레이션으로 돈다
+    $rel = "https://github.com/$Repo/releases/latest/download"
     $man = Invoke-RestMethod "$rel/manifest.json" -UseBasicParsing
     foreach ($k in @(@{ kind = "bridge"; name = "pes-bridge.exe" }, @{ kind = "updater"; name = "pes-bridge-update.exe" })) {
       $a = $man.artifacts.$plat.($k.kind)
@@ -92,14 +102,29 @@ if ($env:PES_BRIDGE_BIN) {
       Invoke-WebRequest "$rel/$($a.file)" -OutFile $f -UseBasicParsing
       if ((Get-FileHash $f -Algorithm SHA256).Hash.ToLower() -ne "$($a.sha256)".ToLower()) { throw "$($k.name) 의 SHA-256 이 목록과 달라요 — 설치하지 않아요" }
       if ($a.size -and (Get-Item $f).Length -ne [int64]$a.size) { throw "$($k.name) 의 크기가 목록과 달라요 — 설치하지 않아요" }
-      Put-Bin $f $k.name
     }
-  } catch { Fail "실행 파일을 받지 못했어요: $($_.Exception.Message)"; Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue; Stop-Install; return }
-  Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue
+  }
+} catch { Fail "실행 파일을 받지 못했어요: $($_.Exception.Message) (있던 판은 그대로 둬요)"; Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue; Stop-Install; return }
+$ver = & (Join-Path $dl "pes-bridge.exe") --version 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $ver) { Fail "받은 브리지가 뜨지 않아요(--version) — 설치를 멈춰요(있던 판은 그대로 둬요)"; Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue; Stop-Install; return }
+# 여기서부터 바꾼다 — Windows 는 돌고 있는 exe 를 바꿀 수 없어 먼저 끈다. 바꾸기 전 실행 파일은 $dl\old 에 둔다(실패하면 되돌린다)
+$old = Join-Path $dl "old"; New-Item -ItemType Directory -Force -Path $old | Out-Null
+Stop-Bridge
+try {
+  foreach ($n in @("pes-bridge.exe", "pes-bridge-update.exe")) {
+    $have = Join-Path $Bin $n
+    if (Test-Path $have) { Copy-Item $have (Join-Path $old $n) -Force -ErrorAction Stop }
+    $new = Join-Path $dl $n
+    if (Test-Path $new) { Put-Bin $new $n }
+  }
+} catch {
+  Fail "실행 파일을 바꾸지 못했어요: $($_.Exception.Message) — 옛 판으로 되돌려요"
+  foreach ($n in @("pes-bridge.exe", "pes-bridge-update.exe")) { $o = Join-Path $old $n; if (Test-Path $o) { try { Put-Bin $o $n } catch { Warn "$n 을 되돌리지 못했어요: $($_.Exception.Message)" } } }
+  Start-OldBridge
+  Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue; Stop-Install; return
 }
+Remove-Item $dl -Recurse -Force -ErrorAction SilentlyContinue
 $Exe = Join-Path $Bin "pes-bridge.exe"
-$ver = & $Exe --version 2>$null
-if ($LASTEXITCODE -ne 0 -or -not $ver) { Fail "받은 브리지가 뜨지 않아요(--version) — 설치를 멈춰요"; Stop-Install; return }
 Ok "pes-bridge $ver"
 
 Step 2 "기본 도구 (Git · Node.js 26 이상)"
@@ -135,7 +160,7 @@ if (-not (Node-Ok)) {
   } catch { Fail "Node.js 를 받지 못했어요: $($_.Exception.Message)" }
 }
 $Node = (Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if (-not $Node -or -not (Node-Ok)) { Fail "Node.js 26 이상이 필요해요 — https://nodejs.org 에서 설치한 뒤 새 PowerShell 창에서 다시 실행해 주세요"; Stop-Install; return }
+if (-not $Node -or -not (Node-Ok)) { Fail "Node.js 26 이상이 필요해요 — https://nodejs.org 에서 설치한 뒤 새 PowerShell 창에서 다시 실행해 주세요"; Start-OldBridge; Stop-Install; return }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Warn "Git 이 없어요 — Claude Code 가 Git Bash 를 써요. https://git-scm.com/download/win 에서 설치해 주세요" }
 
 Step 3 "AI (Claude Code · Codex · OpenCode)"
@@ -146,7 +171,7 @@ if (-not $Claude) {
   Refresh-Path
   $Claude = (Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 }
-if (-not $Claude) { Fail "claude 를 찾지 못했어요 — 새 PowerShell 창에서 다시 실행해 주세요"; if (-not $Test) { Stop-Install; return } }
+if (-not $Claude) { Fail "claude 를 찾지 못했어요 — 새 PowerShell 창에서 다시 실행해 주세요"; if (-not $Test) { Start-OldBridge; Stop-Install; return } }
 else {
   Ok "claude $(& $Claude --version 2>$null)"
   $st = & $Claude auth status 2>$null | Out-String

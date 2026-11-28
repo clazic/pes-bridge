@@ -65,7 +65,8 @@ impl DeviceKey {
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-async fn run1(cmd: &str, args: &[&str]) -> String {
+/// 도우미 명령 하나(5초 안) → 표준 출력. 못 부름 · 시간 넘김 · 실패 종료면 (까닭, 그때까지의 표준 출력)
+async fn run1_result(cmd: &str, args: &[&str]) -> Result<String, (String, String)> {
     let mut c = tokio::process::Command::new(cmd);
     c.args(args)
         .stdin(std::process::Stdio::null())
@@ -75,8 +76,28 @@ async fn run1(cmd: &str, args: &[&str]) -> String {
     c.creation_flags(CREATE_NO_WINDOW);
     let fut = c.output();
     match tokio::time::timeout(std::time::Duration::from_secs(5), fut).await {
-        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => String::new(),
+        Ok(Ok(o)) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(Ok(o)) => Err((
+            format!(
+                "{cmd} 이 실패로 끝났어요({}) {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+        )),
+        Ok(Err(e)) => Err((format!("{cmd} 을 부르지 못했어요: {e}"), String::new())),
+        Err(_) => Err((format!("{cmd} 이 5초 안에 끝나지 않았어요"), String::new())),
+    }
+}
+
+/// 도우미 명령 하나 — 실패하면 까닭을 로그에 남기고 나온 만큼의 출력(못 불렀으면 빈 글 — 그 칸은 비워 보내고, 기기 ID 는 무작위 값으로)
+async fn run1(cmd: &str, args: &[&str]) -> String {
+    match run1_result(cmd, args).await {
+        Ok(s) => s,
+        Err((why, out)) => {
+            crate::log::line(&format!("컴퓨터 정보를 읽지 못했어요 — {why}"));
+            out
+        }
     }
 }
 
@@ -351,6 +372,35 @@ mod tests {
         assert!(!h.hostname.is_empty(), "컴퓨터 이름을 읽는다");
         if cfg!(target_os = "macos") {
             assert!(!h.os_version.is_empty(), "macOS 판을 읽는다");
+        }
+    }
+}
+
+#[cfg(test)]
+mod run1_tests {
+    use super::run1_result;
+
+    /// 도우미 명령이 실패하면 까닭을 돌려준다(예전: 빈 글로 조용히 넘어감 — FIX-docs-33-22s ③)
+    #[tokio::test]
+    async fn helper_failures_have_reasons() {
+        let missing = run1_result("/nonexistent/pes-helper", &[]).await;
+        assert!(
+            missing
+                .as_ref()
+                .is_err_and(|(e, _)| e.contains("부르지 못했어요")),
+            "{missing:?}"
+        );
+        #[cfg(unix)]
+        {
+            let bad = run1_result("/bin/sh", &["-c", "echo part; echo nope >&2; exit 4"]).await;
+            assert!(
+                bad.as_ref().is_err_and(|(e, out)| e.contains("실패로")
+                    && e.contains("nope")
+                    && out == "part\n"),
+                "{bad:?}"
+            );
+            let ok = run1_result("/bin/sh", &["-c", "echo hi"]).await;
+            assert_eq!(ok, Ok("hi\n".to_string()));
         }
     }
 }

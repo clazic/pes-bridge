@@ -74,3 +74,76 @@ fn sh_removes_old_bridge_folder() -> R<()> {
     assert!(dest.join("bin/pes-bridge").is_file() && dest.join("setup/tools.sh").is_file());
     Ok(())
 }
+
+/// install.sh(시험 모드): 받은 브리지가 뜨지 않으면(--version 실패) 설치하지 않는다 — 있던 실행 파일을 그대로 두어 돌던 판이 계속 돈다
+/// (install.ps1 도 같은 순서: 받기 · 확인 → 끄기 → 바꾸기, FIX-docs-33-22s ③)
+#[cfg(target_os = "macos")]
+#[test]
+fn sh_broken_download_keeps_old_binary() -> R<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir()?;
+    let bin = home.path().join(".pes/bridge/bin");
+    std::fs::create_dir_all(&bin)?;
+    let old = "#!/bin/sh\necho old-0.1\n";
+    std::fs::write(bin.join("pes-bridge"), old)?;
+    std::fs::set_permissions(
+        bin.join("pes-bridge"),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+    let broken = home.path().join("broken-bridge");
+    std::fs::write(&broken, "#!/bin/sh\nexit 3\n")?;
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755))?;
+    let out = std::process::Command::new("zsh")
+        .arg(repo().join("install.sh"))
+        .env("HOME", home.path())
+        .env("PES_BRIDGE_SRC", repo())
+        .env("PES_BRIDGE_BIN", &broken)
+        .env("PES_BRIDGE_TEST", "1")
+        .env("PES_BRIDGE_SKIP_RUNTIME", "1")
+        .env_remove("PES_BRIDGE_CONF")
+        .output()?;
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("뜨지 않아요"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(bin.join("pes-bridge"))?,
+        old,
+        "있던 실행 파일을 바꾸지 않아요: {text}"
+    );
+    Ok(())
+}
+
+/// install.ps1(글로 확인): 옛 판 끄기(Stop-Bridge)는 받기 · SHA-256 확인 · --version 확인 뒤, 바꾸기(Put-Bin) 앞이고,
+/// 바꾸기가 실패하면 옛 판을 다시 켠다(Start-OldBridge)
+#[test]
+fn ps1_stops_old_bridge_only_after_download_and_check() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("install.ps1"))?;
+    let body = s
+        .find("&{")
+        .or_else(|| s.find("& {"))
+        .ok_or("본문 시작이 없어요")?;
+    let at = |pat: &str| -> R<usize> {
+        s[body..]
+            .find(pat)
+            .map(|i| i + body)
+            .ok_or_else(|| format!("본문에 「{pat}」가 없어요").into())
+    };
+    let dl = at("Invoke-RestMethod \"$rel/manifest.json\"")?;
+    let sha = at("Get-FileHash $f -Algorithm SHA256")?;
+    let ver = at("--version")?;
+    let stop = at("Stop-Bridge")?;
+    let put = at("Put-Bin")?;
+    let restart = at("Start-OldBridge")?;
+    assert!(
+        dl < stop && sha < stop && ver < stop,
+        "받기 · 확인 뒤에 꺼요"
+    );
+    assert!(stop < put, "끈 뒤에 바꿔요");
+    assert!(put < restart, "바꾸기가 실패하면 옛 판을 다시 켜요");
+    assert!(
+        s.contains("function Start-OldBridge"),
+        "옛 판 다시 켜기 함수"
+    );
+    Ok(())
+}

@@ -51,11 +51,13 @@ HERE="$DEST/setup"
 put_bin() { # $1 원본 파일 $2 이름
   cp "$1" "$DEST/bin/.$2.new" && chmod 755 "$DEST/bin/.$2.new" && mv -f "$DEST/bin/.$2.new" "$DEST/bin/$2"
 }
+# 받기 · 확인을 모두 마친 뒤에만 바꾼다 — 받기 · SHA-256 · 크기 · --version 중 하나라도 실패하면 있던 실행 파일을 그대로 두어
+# 돌던 판(옛 Node 판 · 앞 Rust 판)이 계속 돈다. 옛 판 끄기는 7단계(launchd 다시 등록)에서
+T=$(mktemp -d)
 if [[ -n ${PES_BRIDGE_BIN:-} ]]; then
-  put_bin "$PES_BRIDGE_BIN" pes-bridge
-  [[ -n ${PES_BRIDGE_UPDATE_BIN:-} ]] && put_bin "$PES_BRIDGE_UPDATE_BIN" pes-bridge-update
+  cp "$PES_BRIDGE_BIN" "$T/pes-bridge"
+  [[ -n ${PES_BRIDGE_UPDATE_BIN:-} ]] && cp "$PES_BRIDGE_UPDATE_BIN" "$T/pes-bridge-update"
 else
-  T=$(mktemp -d)
   REL="https://github.com/$REPO/releases/latest/download"
   curl -fsSL "$REL/manifest.json" -o "$T/manifest.json" || { echo "  릴리스 목록(manifest.json)을 받지 못했어요 — 네트워크를 확인하거나 PES_BRIDGE_BIN 으로 실행 파일을 주세요."; rm -rf "$T"; exit 1; }
   for kind in bridge updater; do
@@ -65,15 +67,17 @@ else
     size=$(/usr/bin/plutil -extract "artifacts.$PLAT.$kind.size" raw -o - "$T/manifest.json" 2>/dev/null || true)
     if [[ -z $file || -z $sum ]]; then [[ $kind == bridge ]] && { echo "  릴리스에 이 컴퓨터($PLAT)용 브리지가 없어요."; rm -rf "$T"; exit 1; }; echo "  업데이터가 릴리스에 없어 건너뛰어요"; continue; fi
     [[ $file == */* ]] && { echo "  릴리스 목록의 파일 이름이 맞지 않아요: $file"; rm -rf "$T"; exit 1; }
-    curl -fsSL "$REL/$file" -o "$T/$name"
+    curl -fsSL "$REL/$file" -o "$T/$name" || { echo "  $name 을 받지 못했어요 — 설치하지 않아요"; rm -rf "$T"; exit 1; }
     got=$(shasum -a 256 "$T/$name" | awk '{print $1}')
     [[ $got == $sum ]] || { echo "  $name 의 SHA-256 이 목록과 달라요 — 설치하지 않아요"; rm -rf "$T"; exit 1; }
     [[ -z $size || $(stat -f %z "$T/$name") == $size ]] || { echo "  $name 의 크기가 목록과 달라요 — 설치하지 않아요"; rm -rf "$T"; exit 1; }
-    put_bin "$T/$name" "$name"
   done
-  rm -rf "$T"
 fi
-VER=$("$DEST/bin/pes-bridge" --version 2>/dev/null) || { echo "  받은 브리지가 뜨지 않아요(--version) — 설치를 멈춰요"; exit 1; }
+chmod 755 "$T/pes-bridge"
+VER=$("$T/pes-bridge" --version 2>/dev/null) && [[ -n $VER ]] || { echo "  받은 브리지가 뜨지 않아요(--version) — 설치를 멈춰요(있던 판은 그대로 둬요)"; rm -rf "$T"; exit 1; }
+put_bin "$T/pes-bridge" pes-bridge
+[[ -f "$T/pes-bridge-update" ]] && put_bin "$T/pes-bridge-update" pes-bridge-update
+rm -rf "$T"
 echo "  pes-bridge $VER"
 
 echo "[2/7] 실행 환경(Node.js · Python · Claude Code · Codex · OpenCode)"
