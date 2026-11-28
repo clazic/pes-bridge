@@ -30,7 +30,7 @@ pub struct ControlInfo {
 pub struct Health {
     pub version: String,
     pub pid: u32,
-    /// starting · ready · degraded · offline · blocked(RunState::name)
+    /// starting · ready · degraded · offline · blocked · outdated · unlinked(RunState::name)
     pub state: String,
     pub busy: usize,
     pub draining: bool,
@@ -47,8 +47,12 @@ pub enum RunState {
     Degraded = 2,
     /// 아직 준비되지 않았고 PES 에 닿지 않음(컴퓨터 확인 · 알림 연결 실패)
     Offline = 3,
-    /// 아직 준비되지 않았고 PES 가 이 컴퓨터를 막음
+    /// 아직 준비되지 않았고 PES 가 이 컴퓨터를 막음(사람이 막음 — 업데이터는 제한 없이 기다린다)
     Blocked = 4,
+    /// 아직 준비되지 않았고 PES 가 이 판이 낮다고 함(update_required) — 판이 깨진 것이 아니다. 업데이터는 더 새 판을 찾는다
+    Outdated = 5,
+    /// 아직 준비되지 않았고 일할 계정이 없음(붙은 계정 없음 · 로그인 기다림 · 키가 죽음) — 판 탓이 아니다
+    Unlinked = 6,
 }
 
 impl RunState {
@@ -58,6 +62,8 @@ impl RunState {
             2 => RunState::Degraded,
             3 => RunState::Offline,
             4 => RunState::Blocked,
+            5 => RunState::Outdated,
+            6 => RunState::Unlinked,
             _ => RunState::Starting,
         }
     }
@@ -68,6 +74,8 @@ impl RunState {
             RunState::Degraded => "degraded",
             RunState::Offline => "offline",
             RunState::Blocked => "blocked",
+            RunState::Outdated => "outdated",
+            RunState::Unlinked => "unlinked",
             RunState::Starting => "starting",
         }
     }
@@ -79,6 +87,8 @@ impl RunState {
             "degraded" => RunState::Degraded,
             "offline" => RunState::Offline,
             "blocked" => RunState::Blocked,
+            "outdated" => RunState::Outdated,
+            "unlinked" => RunState::Unlinked,
             _ => RunState::Starting,
         }
     }

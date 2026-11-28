@@ -57,7 +57,13 @@ mod t {
             }
             // offline: PES 에 닿지 않아 준비되지 않은 판(교체 순간 PES 가 끊김 흉내) — fake-pes-up 파일이 생기면 준비됨
             let pes_up = l.root.join("fake-pes-up");
-            if mode == "offline" || mode == "blocked" {
+            if mode == "outdated" {
+                // PES 가 이 판도 낮다고 함(update_required) — 더 새 판이 있어야 붙는다
+                ctrl.set_state(RunState::Outdated);
+            } else if mode == "unlinked" {
+                // 붙은 계정이 없거나 키가 죽음 — 판 탓이 아니다
+                ctrl.set_state(RunState::Unlinked);
+            } else if mode == "offline" || mode == "blocked" {
                 ctrl.set_state(if mode == "offline" {
                     RunState::Offline
                 } else {
@@ -271,6 +277,11 @@ mod t {
                 .route("/dl/{name}", axum::routing::get(serve_file))
                 .route("/latest/{name}", latest)
                 .route("/rel/{tag}/{name}", rel)
+                // Cloudflare 앞단이 PES 점검 중에 주는 꼴(502) — PES 에 닿은 것이 아니다
+                .route(
+                    "/pes502",
+                    axum::routing::get(|| async { StatusCode::BAD_GATEWAY }),
+                )
                 .with_state(Arc::clone(&files));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let port = listener.local_addr()?.port();
@@ -488,6 +499,13 @@ mod t {
         /// PES 에 닿는 확인(PES_BASE = 가짜 배포 서버 — 아무 답이나 오면 닿는 것). 준비되지 못한 판을 판 탓으로 보는 시험에 쓴다
         async fn check_pes_up(&self) -> Result<(i32, String)> {
             let base = self.base.to_string();
+            self.updater(&["check", "--now"], &[("PES_BASE", &base)], true)
+                .await
+        }
+
+        /// PES_BASE 를 정해 돌린다(가짜 배포 서버의 다른 길 등)
+        async fn check_pes_at(&self, path: &str) -> Result<(i32, String)> {
+            let base = format!("{}{path}", self.base);
             self.updater(&["check", "--now"], &[("PES_BASE", &base)], true)
                 .await
         }
@@ -1264,6 +1282,31 @@ mod t {
         let silent = fake("silent", "")?;
         let (c4, _) = run(&silent)?;
         ensure(c4 != 0, "--build-info 가 없는 실행 파일을 받아 줌")?;
+        // (재검수 3 · 4) #!/bin/sh 로 적었으니 POSIX sh(dash — Ubuntu CI 의 sh)에서도 돈다(pipefail 은 dash 에 없다)
+        let dash = Path::new("/bin/dash");
+        if dash.is_file() {
+            let o = std::process::Command::new(dash)
+                .arg(&sh)
+                .arg(&good)
+                .output()?;
+            let t = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            ensure(
+                o.status.success(),
+                &format!("dash 에서 운영 빌드를 거부함: {t}"),
+            )?;
+            let o = std::process::Command::new(dash)
+                .arg(&sh)
+                .arg(&silent)
+                .output()?;
+            ensure(
+                !o.status.success(),
+                "dash 에서 --build-info 없는 실행 파일을 받아 줌",
+            )?;
+        }
         Ok(())
     }
 
@@ -1557,6 +1600,133 @@ mod t {
         Ok(())
     }
 
+    /// (재검수 3 · 1) PES 앞단이 5xx(점검 중 502 등)로 답하면 PES 에 닿은 것이 아니다 — 새 판이 offline 이어도 몇 번이든 기다리고 bad 로 적지 않는다
+    async fn u33_pes_5xx_is_unreachable(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "offline", Pub::default())?;
+        for i in 1..=4 {
+            let (code, err) = e.check_pes_at("pes502").await?;
+            ensure(
+                code == 2 && err.contains("pes_unreachable"),
+                &format!("{i}번째: PES 가 502 인데 기다림이 아님 {code} {err}"),
+            )?;
+            ensure(
+                e.bad().get("0.2.0").is_none(),
+                &format!("{i}번째: PES 가 502 인데 bad-versions {}", e.bad()),
+            )?;
+        }
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "PES 가 502 인데 되돌림",
+        )?;
+        Ok(())
+    }
+
+    /// (재검수 3 · 2) 새 판도 PES 가 낮다고 하면(update_required → outdated) 막힘(blocked)처럼 끝없이 기다리지 않는다 —
+    /// 깐 것으로 끝내고(bad 아님) 바로 더 새 판을 확인한다. 더 새 판이 있으면 같은 실행에서 그 판으로 바꾼다
+    async fn u34_outdated_new_version_looks_for_newer(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "outdated", Pub::default())?;
+        let base = e.base.to_string();
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge-update"));
+        c.kill_on_drop(true)
+            .args(["check", "--now"])
+            .env("PES_UPDATE_HOME", &e.home)
+            .env("PES_UPDATE_URL", &e.url)
+            .env("PES_UPDATE_SERVICE", "direct")
+            .env("PES_UPDATE_READY_SEC", "8")
+            .env("PES_UPDATE_STABLE_SEC", "3")
+            .env("PES_BASE", &base)
+            .env("PES_UPDATE_TEST_PUBKEY", &e.pk)
+            .env_remove("PES_BRIDGE_NO_UPDATE")
+            .env_remove("PES_UPDATE_TEST_CRASH_AT")
+            .env_remove("PES_UPDATE_LOG");
+        let child = c.output();
+        let swapped = async {
+            // 0.2.0 으로 바꾼 뒤(준비 확인 8초 동안) 0.3.0 을 낸다
+            let until = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < until {
+                if e.bin_version().await.ok().as_deref() == Some("rust-0.2.0") {
+                    return e.publish(k, "0.3.0", "ok", Pub::default()).map(|()| true);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(false)
+        };
+        let (o, swapped) = tokio::join!(child, swapped);
+        let o = o?;
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        ensure(swapped?, &format!("0.2.0 으로 바꾸지 않음: {err}"))?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!(
+                "판이 낮다는 것은 깨진 판이 아닌데 bad-versions: {} / {err}",
+                e.bad()
+            ),
+        )?;
+        ensure(
+            !err.contains("rollback"),
+            &format!("판이 낮다고 되돌림: {err}"),
+        )?;
+        ensure(
+            o.status.code() == Some(0),
+            &format!("종료 코드 {:?}: {err}", o.status.code()),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.3.0",
+            &format!("더 새 판(0.3.0)을 확인하지 않음: {err}"),
+        )?;
+        ensure(
+            e.state()?["phase"] == "done",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.3.0"),
+            "0.3.0 이 돌지 않음",
+        )?;
+        Ok(())
+    }
+
+    /// (재검수 3 · 3) 붙은 계정이 없거나 키가 죽어(unlinked) 준비되지 못한 새 판은 판 탓이 아니다 — 깐 것으로 끝내고 bad 로 적지 않는다.
+    /// 다만 교체 전 판은 알림에 붙어 있었는데 새 판만 unlinked 면 판 탓으로 되돌린다
+    async fn u35_unlinked_is_not_the_versions_fault(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "unlinked", Pub::default())?;
+        let (code, err) = e.check_pes_up().await?;
+        ensure(
+            code == 0 && !err.contains("rollback"),
+            &format!("계정이 없을 뿐인데: {code} {err}"),
+        )?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!("계정이 없을 뿐인데 bad-versions: {}", e.bad()),
+        )?;
+        ensure(
+            e.state()?["phase"] == "done",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
+        // 다음 판도 그대로 받는다(앞 판을 건너뛰지 않는다)
+        e.publish(k, "0.3.0", "unlinked", Pub::default())?;
+        let (code1, err1) = e.check_pes_up().await?;
+        ensure(
+            code1 == 0 && e.bin_version().await? == "rust-0.3.0",
+            &format!("다음 판: {code1} {err1}"),
+        )?;
+        // 옛 판은 붙어 있었는데 새 판만 연결이 없다 — 판 탓
+        let e2 = Env::new(k, "live").await?;
+        e2.publish(k, "0.2.0", "unlinked", Pub::default())?;
+        let (code2, err2) = e2.check_pes_up().await?;
+        ensure(
+            code2 == 1 && err2.contains("rollback ok"),
+            &format!("붙어 있던 계정이 새 판에서 끊겼는데 받아 줌: {code2} {err2}"),
+        )?;
+        Ok(())
+    }
+
     /// (재검수 4) 옛 브리지가 끝내라는 말을 듣지 않고 우리 설치의 프로세스로도 확인되지 않으면(강제로 끄지 않음) —
     /// 말없이 넘어가지 않고 교체 실패로 적는다. bin 은 옛 판으로 되돌리고(판 탓 아님 · bad 없음) 옛 프로세스는 그대로 일한다
     async fn u26_old_refuses_to_stop(k: &Keys) -> Result<()> {
@@ -1798,6 +1968,9 @@ mod t {
             u30_self_update_uses_resolved_release,
             u31_prev_version_unreadable,
             u32_recover_old_not_ready,
+            u33_pes_5xx_is_unreachable,
+            u34_outdated_new_version_looks_for_newer,
+            u35_unlinked_is_not_the_versions_fault,
             u15_production_trust,
             u16_no_secrets,
             repo_no_secret_key,

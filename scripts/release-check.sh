@@ -3,7 +3,8 @@
 # 시험 빌드(trust=test — debug 빌드, 시험 키 PES_UPDATE_TEST_PUBKEY 를 믿음)나 운영 공개 키가 0개인 빌드면 멈춘다.
 # 배포 파일은 반드시 `cargo build --release -p pes-bridge -p pes-bridge-update` 로만 만든다(시험을 돌린 target/debug 의 것을 쓰지 않는다).
 # 쓰는 법: sh scripts/release-check.sh target/release/pes-bridge target/release/pes-bridge-update
-set -euo pipefail
+# POSIX sh(dash) 에는 pipefail 이 없다 — 아래 파이프는 출력이 비었는지로 거른다
+set -eu
 if [ "$#" -eq 0 ]; then
   echo "쓰는 법: sh scripts/release-check.sh <실행 파일>..." >&2
   exit 2
