@@ -3,6 +3,7 @@
 //! 알림 갈래: 「<slug> chat」 → 채팅, 「<slug> polish」 → 다듬기, 「<slug> rag」(내 자료 다듬기)는 옮기지 않아 무시, 그 밖은 라운드.
 use crate::log::line;
 use crate::pes::Pes;
+use crate::updater::{Required, Updater};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -51,9 +52,24 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
     if let Ok(v) = HeaderValue::from_str(&pes.account.id) {
         h.insert("x-pes-account", v);
     }
-    let (ws, _) = tokio_tungstenite::connect_async(req)
-        .await
-        .context("PES 알림에 붙지 못했어요")?;
+    let (ws, _) = match tokio_tungstenite::connect_async(req).await {
+        Ok(x) => x,
+        Err(e) => {
+            // 판이 낮으면 PES 는 403 + {reason: update_required, min, message} 로 답한다
+            if let tokio_tungstenite::tungstenite::Error::Http(r) = &e
+                && r.status().as_u16() == 403
+                && let Some(req) = r
+                    .body()
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                    .as_ref()
+                    .and_then(Required::from_json)
+            {
+                return Err(anyhow::Error::new(req));
+            }
+            return Err(anyhow::Error::new(e).context("PES 알림에 붙지 못했어요"));
+        }
+    };
     line(&format!("[{}] PES 알림에 붙었어요", pes.account.id));
     for w in [
         Work::Round("붙음 · 밀린 일 확인".to_string()),
@@ -96,10 +112,10 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
     }
 }
 
-/// 끊기면 다시 붙는다(1초 ~ 60초, 막혔으면 10분).
+/// 끊기면 다시 붙는다(1초 ~ 60초, 막혔거나 판이 낮으면 10분 — 판이 낮으면 업데이터에 「지금 확인」을 부탁한다).
 /// 붙지 못했을 때 PES 가 이 키를 받지 않으면(401) 토큰을 갱신해 보고, 안 되면(다른 곳에서 새로 「허용」했거나 연결 취소)
 /// 죽은 키로 두드리지 않는다 — 다시 붙이라고 한 번 알리고 10분마다만 본다(Node 브리지 failed 와 같다).
-pub async fn run(pes: &Pes, machine: &str, tx: Sender<Work>) {
+pub async fn run(pes: &Pes, machine: &str, updater: &Updater, tx: Sender<Work>) {
     let mut retry: u32 = 0;
     let mut dead = false;
     loop {
@@ -108,6 +124,13 @@ pub async fn run(pes: &Pes, machine: &str, tx: Sender<Work>) {
                 retry = 0;
                 dead = false;
                 w
+            }
+            Err(e) if e.is::<Required>() => {
+                if let Some(r) = e.downcast_ref::<Required>() {
+                    updater.report(pes, r).await;
+                }
+                retry = 0;
+                Duration::from_secs(600)
             }
             Err(e) if let (401, stale) = pes.me_status().await => {
                 if !pes.account.uses_file_key()

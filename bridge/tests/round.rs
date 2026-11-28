@@ -41,6 +41,9 @@ const OAUTH_7: &str = "oauth-access-seven-0123456789";
 const OAUTH_9: &str = "oauth-access-nine-0123456789";
 /// PES 에 등록된 KOSIS 키(키 중계 시험) — 조사 CLI 에는 가지 않고 가짜 기관 서버에만 닿아야 한다
 const RELAY_KOSIS_KEY: &str = "RELAYKOSIS-0123456789abcdef";
+/// 판이 낮을 때 PES 가 주는 최소 판 · 안내(pes-web src/bridgever.ts updateMessage 꼴)
+const MIN_VER: &str = "9.0.0";
+const MIN_MSG: &str = "PES 브리지 판이 낮아 일을 받지 않아요(최소 판 9.0.0) — 곧 스스로 업데이트해요. 안 되면 설치 명령을 다시 실행해 주세요.";
 
 /// 토큰 → (사람 번호, 이메일)
 fn user(token: &str) -> Option<(i64, &'static str)> {
@@ -80,6 +83,10 @@ struct Fake {
     live_closed: Vec<String>,
     /// /mcp/me 가 503 으로 답할 토큰(PES 가 잠깐 답하지 못함)
     me_503: Vec<String>,
+    /// 브리지 판이 낮다(update_required)고 답할 곳: "computer" · "live" · "pending" (빈 글 = 막지 않음)
+    min_at: &'static str,
+    /// /mcp/live 에 붙으려 한 수(막힌 것까지)
+    live_tries: u32,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -182,6 +189,12 @@ async fn mcp(State(st): State<St>, h: HeaderMap, body: Bytes) -> Response {
         .unwrap_or_default();
     let mut f = lock(&st);
     f.paths.push(format!("mcp:{name}"));
+    if name == "pending_work" && f.min_at == "pending" {
+        // PES 서버(pes-web src/mcp.ts pending_work): 판이 낮은 브리지에는 빈 목록 + 이유 코드 · 안내
+        return ok(
+            json!({ "chats": [], "polish": [], "start": [], "review": [], "new": [], "open": [], "reason": "update_required", "min": MIN_VER, "note": MIN_MSG }),
+        );
+    }
     match name {
         "pending_work" => {
             let chats = if f.chat_on && f.answers.is_empty() {
@@ -378,10 +391,18 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
                 .push(serde_json::from_str(u).unwrap_or(Value::Null));
             jr(StatusCode::OK, json!({ "ok": true }))
         }
-        "/mcp/computer" => jr(
-            StatusCode::OK,
-            json!({ "allowed": true, "machine": b.get("machine") }),
-        ),
+        "/mcp/computer" => {
+            if lock(&st).min_at == "computer" {
+                return jr(
+                    StatusCode::OK,
+                    json!({ "allowed": false, "reason": "update_required", "min": MIN_VER, "message": MIN_MSG, "access": "", "machine": b.get("machine") }),
+                );
+            }
+            jr(
+                StatusCode::OK,
+                json!({ "allowed": true, "machine": b.get("machine") }),
+            )
+        }
         "/mcp/beat" => {
             lock(&st).beats.push(b);
             jr(StatusCode::OK, json!({ "ok": true }))
@@ -449,6 +470,17 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
 async fn live(State(st): State<St>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
     if !authed(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    {
+        let mut f = lock(&st);
+        f.live_tries += 1;
+        if f.min_at == "live" {
+            // PES 서버(pes-web src/mcp.ts mcpLive): 403 + {error, reason, min, message}
+            return jr(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "update_required", "reason": "update_required", "min": MIN_VER, "message": MIN_MSG }),
+            );
+        }
     }
     let acc = h
         .get("x-pes-account")
@@ -595,6 +627,9 @@ fn bridge_cmd(
     };
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"));
     cmd.args(args);
+    // 이 컴퓨터의 진짜 업데이터 · launchctl 을 부르지 않게(시험이 정한 것만)
+    cmd.env_remove("PES_UPDATE_HOME")
+        .env_remove("PES_LAUNCHCTL");
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -618,8 +653,16 @@ fn bridge_cmd(
 
 /// 브리지를 띄우고 출력(로그)을 파일로 받는다
 fn spawn_bridge_logged(e: &Env, out: &Path) -> R<tokio::process::Child> {
+    spawn_bridge_logged_with(e, out, &[])
+}
+
+fn spawn_bridge_logged_with(
+    e: &Env,
+    out: &Path,
+    extra: &[(&str, &str)],
+) -> R<tokio::process::Child> {
     let f = std::fs::File::create(out)?;
-    let mut cmd = bridge_cmd(e, "claude-code", false, false, &[], &[])?;
+    let mut cmd = bridge_cmd(e, "claude-code", false, false, &[], extra)?;
     cmd.stdout(std::process::Stdio::from(f.try_clone()?))
         .stderr(std::process::Stdio::from(f));
     Ok(cmd.spawn()?)
@@ -1630,5 +1673,229 @@ async fn relay_round(binary: bool) -> R<()> {
         "키별 호출 수를 PES 에 올려요"
     );
     assert_eq!(f.bad_sig, 0);
+    Ok(())
+}
+
+// ───────── 티켓 23 고침: 브리지 판이 낮다(update_required) ─────────
+
+/// 가짜 업데이터(설치 배치 bin/pes-bridge-update) — 부른 인자를 한 줄씩 적는다. 돌려주는 값: (PES_UPDATE_HOME, 적는 파일)
+#[cfg(unix)]
+fn fake_updater(e: &Env) -> R<(PathBuf, PathBuf)> {
+    let root = e.home.path().join("upd");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let calls = e.home.path().join("updater-calls.txt");
+    let exe = bin.join("pes-bridge-update");
+    std::fs::write(
+        &exe,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+    )?;
+    exec_bits(&exe)?;
+    Ok((root, calls))
+}
+
+fn lines_of(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+async fn wait_lines(p: &Path, n: usize, secs: u64) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        if lines_of(p).len() >= n {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
+/// 컴퓨터 확인(/mcp/computer)에서 판이 낮다 → 안내를 로그 · 작업 로그에 남기고 업데이터에 check --now 를 한 번 부탁, 알림에는 붙지 않는다
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn update_required_at_computer_asks_updater() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.min_at = "computer";
+    })
+    .await?;
+    let (upd, calls) = fake_updater(&e)?;
+    let out = e.home.path().join("bridge-out.log");
+    let upd = upd.to_string_lossy().into_owned();
+    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
+    let asked = wait_lines(&calls, 1, 30).await;
+    let logged = wait_for(&e.st, 10, |f| has_log(f, "bridge_update_required")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let log = std::fs::read_to_string(&out).unwrap_or_default();
+    let tries = lock(&e.st).live_tries;
+    let _ = child.kill().await;
+    assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
+    assert_eq!(lines_of(&calls), vec!["check --now".to_string()]);
+    assert!(log.contains(MIN_MSG), "PES 의 안내를 로그에 남겨요: {log}");
+    assert!(logged, "PES 작업 로그(bridge_update_required)에도 남겨요");
+    assert_eq!(tries, 0, "판이 낮으면 알림에 붙지 않아요");
+    Ok(())
+}
+
+/// pending_work 가 판이 낮다(빈 목록 + 안내) → 라운드 · 채팅 · 다듬기 갈래가 모두 봐도 업데이터에는 한 번만 부탁하고, AI 는 띄우지 않는다
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn update_required_in_pending_work_asks_once() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.min_at = "pending").await?;
+    let (upd, calls) = fake_updater(&e)?;
+    let out = e.home.path().join("bridge-out.log");
+    let upd = upd.to_string_lossy().into_owned();
+    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
+    let asked = wait_lines(&calls, 1, 30).await;
+    // 알림(붙음 · 일 생김)마다 갈래 셋이 pending_work 를 본다 — 그동안 더 부르지 않는지 본다
+    let seen = wait_for(&e.st, 15, |f| {
+        f.paths
+            .iter()
+            .filter(|p| p.as_str() == "mcp:pending_work")
+            .count()
+            >= 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let log = std::fs::read_to_string(&out).unwrap_or_default();
+    let (reported, submits) = {
+        let f = lock(&e.st);
+        (
+            f.logs
+                .iter()
+                .filter(|l| {
+                    l.get("action").and_then(Value::as_str) == Some("bridge_update_required")
+                })
+                .count(),
+            f.submits.len(),
+        )
+    };
+    let _ = child.kill().await;
+    assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
+    assert!(seen, "갈래 셋이 pending_work 를 봐요");
+    assert_eq!(
+        lines_of(&calls),
+        vec!["check --now".to_string()],
+        "같은 까닭으로는 한 번만 부탁해요"
+    );
+    assert_eq!(
+        log.matches(MIN_MSG).count(),
+        1,
+        "안내는 한 번만 남겨요: {log}"
+    );
+    assert_eq!(reported, 1, "PES 작업 로그에도 한 번");
+    assert!(ai_log(&e.log).is_empty(), "AI 는 띄우지 않아요");
+    assert_eq!(submits, 0);
+    Ok(())
+}
+
+/// 알림(/mcp/live)이 403 + update_required → 업데이터에 부탁하고, 곧바로 다시 붙으려 두드리지 않는다(10분 뒤)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn update_required_at_live_asks_updater_and_backs_off() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.min_at = "live";
+    })
+    .await?;
+    let (upd, calls) = fake_updater(&e)?;
+    let out = e.home.path().join("bridge-out.log");
+    let upd = upd.to_string_lossy().into_owned();
+    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
+    let asked = wait_lines(&calls, 1, 30).await;
+    // 예전에는 1 · 2 · 4초 뒤 다시 붙으려 했다
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let log = std::fs::read_to_string(&out).unwrap_or_default();
+    let tries = lock(&e.st).live_tries;
+    let _ = child.kill().await;
+    assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
+    assert_eq!(lines_of(&calls), vec!["check --now".to_string()]);
+    assert!(log.contains(MIN_MSG), "PES 의 안내를 로그에 남겨요: {log}");
+    assert_eq!(tries, 1, "판이 낮으면 10분 뒤에 다시 붙어요: {log}");
+    Ok(())
+}
+
+/// macOS: 업데이터 서비스(launchd plist)가 있으면 launchctl kickstart 로 깨운다 — 업데이터를 브리지 자식으로 띄우지 않는다(가짜 launchctl)
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn update_required_kicks_launchd_updater() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.min_at = "computer";
+    })
+    .await?;
+    let (upd, calls) = fake_updater(&e)?;
+    let agents = e.home.path().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents)?;
+    std::fs::write(agents.join("kr.seliq.pes-bridge-update.plist"), "<plist/>")?;
+    let kicks = e.home.path().join("launchctl-calls.txt");
+    let launchctl = e.home.path().join("fake-launchctl");
+    std::fs::write(
+        &launchctl,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", kicks.display()),
+    )?;
+    exec_bits(&launchctl)?;
+    let out = e.home.path().join("bridge-out.log");
+    let upd = upd.to_string_lossy().into_owned();
+    let lc = launchctl.to_string_lossy().into_owned();
+    let mut child = spawn_bridge_logged_with(
+        &e,
+        &out,
+        &[("PES_UPDATE_HOME", &upd), ("PES_LAUNCHCTL", &lc)],
+    )?;
+    let kicked = wait_lines(&kicks, 1, 30).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let log = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = child.kill().await;
+    let uid = tokio::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .await?;
+    let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
+    assert!(kicked, "launchctl 을 불러요: {log}");
+    assert_eq!(
+        lines_of(&kicks),
+        vec![format!("kickstart gui/{uid}/kr.seliq.pes-bridge-update")]
+    );
+    assert!(
+        lines_of(&calls).is_empty(),
+        "서비스가 있으면 실행 파일을 직접 띄우지 않아요"
+    );
+    Ok(())
+}
+
+/// 업데이터가 없으면(ticket-23 설치) 안내만 남기고 아무것도 띄우지 않는다
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn update_required_without_updater_only_logs() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.min_at = "computer";
+    })
+    .await?;
+    let out = e.home.path().join("bridge-out.log");
+    let none = e.home.path().join("no-updater");
+    let none = none.to_string_lossy().into_owned();
+    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &none)])?;
+    let logged = wait_for(&e.st, 30, |f| has_log(f, "bridge_update_required")).await;
+    let log = std::fs::read_to_string(&out).unwrap_or_default();
+    let ev = lock(&e.st)
+        .logs
+        .iter()
+        .find(|l| l.get("action").and_then(Value::as_str) == Some("bridge_update_required"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let _ = child.kill().await;
+    assert!(logged, "PES 작업 로그에 남겨요: {log}");
+    assert!(log.contains(MIN_MSG), "{log}");
+    assert!(
+        log.contains("업데이터(pes-bridge-update)가 없어요"),
+        "{log}"
+    );
+    assert_eq!(ev.pointer("/detail/asked"), Some(&Value::Bool(false)));
+    assert_eq!(ev.pointer("/detail/min"), Some(&json!(MIN_VER)));
     Ok(())
 }

@@ -183,8 +183,12 @@ impl Pes {
             .await;
     }
 
-    /// 이 컴퓨터로 PES 를 써도 되나 → (허용, 까닭, 기기 ID). 서버에 길이 없으면(404) 허용
-    pub async fn computer(&self, info: &Value) -> Result<(bool, String, String)> {
+    /// 이 컴퓨터로 PES 를 써도 되나 → (허용, 까닭, 판이 낮음). 서버에 길이 없으면(404) 허용.
+    /// 판이 낮으면(reason update_required) 까닭은 PES 의 안내(message)다
+    pub async fn computer(
+        &self,
+        info: &Value,
+    ) -> Result<(bool, String, Option<crate::updater::Required>)> {
         let key = self.key().await?;
         let r = self
             .http
@@ -195,31 +199,25 @@ impl Pes {
             .await
             .context("PES 에 닿지 않아요(/mcp/computer)")?;
         let status = r.status().as_u16();
-        let machine = info
-            .get("machine")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         if status == 404 {
-            return Ok((true, String::new(), machine));
+            return Ok((true, String::new(), None));
         }
         let j: Value = r.json().await.unwrap_or(Value::Null);
         if status == 401 {
             bail!("PES 가 이 연결을 받지 않아요(401) — 다시 붙여야 해요");
         }
         let allowed = j.get("allowed").and_then(Value::as_bool).unwrap_or(false);
-        let reason = j
-            .get("reason")
-            .or_else(|| j.get("error"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        let m = j
-            .get("machine")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or(machine);
-        Ok((allowed, reason, m))
+        let required = crate::updater::Required::from_json(&j);
+        let reason = match &required {
+            Some(r) => r.message.to_string(),
+            None => j
+                .get("reason")
+                .or_else(|| j.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}")),
+        };
+        Ok((allowed, reason, required))
     }
 
     /// 이 연결에 기기 키를 묶는다(POST /mcp/device, 연결 토큰마다 한 번)

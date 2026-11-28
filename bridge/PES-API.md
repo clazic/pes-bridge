@@ -97,6 +97,9 @@ PC AI 라운드는 크레딧을 쓰지 않는다. 브리지는 크레딧 · 결�
 | --- | --- |
 | `bridge_chat_end` | 채팅 답 실행이 끝남. `detail`: 엔진 · 물음 수 · 오류 |
 | `bridge_polish_end` | 다듬기 실행이 끝남. `detail`: 엔진 · 조각 수 · 오류 |
+| `bridge_update_required` | PES 가 브리지 판이 낮다고 해 일을 받지 못함(`result` denied). `why`: PES 의 안내, `detail`: `min`(최소 판) · `version`(이 브리지 판) · `asked`(업데이터에 「지금 확인」을 부탁했는지). 같은 최소 판으로는 30분에 한 번 |
+
+브리지가 「판이 낮음」(`reason: update_required`)을 읽는 곳: `POST /mcp/computer`(`{allowed: false, reason, min, message}`) · `GET /mcp/live`(403 + `{error, reason, min, message}`) · `pending_work`(빈 목록 + `reason` · `min` · `note`). 받으면 안내를 로그에 남기고, 업데이터가 있으면 「지금 확인」을 부탁한다(macOS `launchctl kickstart gui/<uid>/kr.seliq.pes-bridge-update`, Windows `schtasks /Run /TN "PES Bridge Update"`, 그 밖 `pes-bridge-update check --now`). 알림 연결은 10분 뒤 다시 붙는다.
 
 ## 남은 것(정할 것)
 

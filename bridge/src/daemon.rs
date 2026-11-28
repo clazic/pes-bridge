@@ -13,6 +13,7 @@ use crate::pes::{self, Pes};
 use crate::relay::Relay;
 use crate::round::{self, Bridge};
 use crate::runner::Limits;
+use crate::updater::Updater;
 use crate::vault::Vault;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ pub struct Shared {
     pub host: crate::device::HostFacts,
     /// 지금 도는 일 수(라운드 · 채팅 · 다듬기, 모든 계정) — 업데이터(티켓 24)가 「쉬는 중」을 볼 자리
     pub busy: Arc<AtomicUsize>,
+    /// 판이 낮을 때 업데이터에 「지금 확인」 부탁(컴퓨터에 하나 — 계정마다 따로 부르지 않게)
+    pub updater: Arc<Updater>,
 }
 
 /// 도는 동안 busy 를 하나 올려 두는 표
@@ -72,7 +75,7 @@ pub fn device_info(machine: &str, host: &crate::device::HostFacts, account: &str
 }
 
 /// 이 컴퓨터로 PES 를 써도 될 때까지(안 되면 10분마다 다시 묻는다). once 면 한 번만 묻고 결과를 돌려준다
-pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool) -> bool {
+pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool, updater: &Updater) -> bool {
     let mut said = String::new();
     loop {
         match pes.computer(info).await {
@@ -85,7 +88,11 @@ pub async fn wait_allowed(pes: &Pes, info: &Value, once: bool) -> bool {
                 }
                 return true;
             }
-            Ok((false, why, _)) => {
+            Ok((false, why, required)) => {
+                if let Some(r) = &required {
+                    // 판이 낮다 — 안내 · 업데이터 부탁(같은 최소 판은 30분에 한 번)
+                    updater.report(pes, r).await;
+                }
                 if said != why {
                     line(&format!(
                         "[{}] 이 컴퓨터는 지금 PES 를 쓸 수 없어요 — {why} (10분마다 다시 확인해요)",
@@ -114,6 +121,7 @@ pub async fn bridge_for(
     base: &str,
     paths: &Arc<Paths>,
     relay: &Arc<Relay>,
+    updater: &Arc<Updater>,
     acc: Account,
 ) -> Result<Arc<Bridge>> {
     let pes = Arc::new(Pes::new(base.to_string(), acc)?);
@@ -134,6 +142,8 @@ pub async fn bridge_for(
         limits: Limits::from_env(),
         vault: Vault::default(),
         relay: Arc::clone(relay),
+        // clone: Arc — 계정들이 같은 업데이터 부탁 간격을 함께 쓴다
+        updater: Arc::clone(updater),
         _local_stop: local_stop,
     }))
 }
@@ -228,9 +238,9 @@ async fn account_main(sh: Arc<Shared>, acc: Account) {
 }
 
 async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
-    let b = bridge_for(&sh.base, &sh.paths, &sh.relay, acc).await?;
+    let b = bridge_for(&sh.base, &sh.paths, &sh.relay, &sh.updater, acc).await?;
     let info = device_info(&sh.machine, &sh.host, &b.pes.account.id);
-    wait_allowed(&b.pes, &info, false).await;
+    wait_allowed(&b.pes, &info, false, &sh.updater).await;
     let mut set = JoinSet::new();
     let (tx, mut rx) = mpsc::channel::<Work>(64);
     let (rtx, rrx) = mpsc::channel::<String>(64);
@@ -253,7 +263,8 @@ async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
     let pes = Arc::clone(&b.pes);
     // clone: 기기 ID 글 — 알림 작업이 자기 몫으로 갖는다
     let machine = sh.machine.clone();
-    set.spawn(async move { live::run(&pes, &machine, tx).await });
+    let updater = Arc::clone(&sh.updater);
+    set.spawn(async move { live::run(&pes, &machine, &updater, tx).await });
     while let Some(w) = rx.recv().await {
         // 갈래가 밀려 가득 찼으면(64) 이번 알림은 버린다 — 이미 확인이 줄에 있다
         let _ = match w {

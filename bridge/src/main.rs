@@ -29,6 +29,7 @@ mod round;
 mod runner;
 mod task;
 mod time;
+mod updater;
 mod vault;
 
 use anyhow::{Context, Result};
@@ -262,13 +263,15 @@ async fn once(paths: paths::Paths, base: &str) -> Result<ExitCode> {
     let relay = relay::Relay::start()
         .await
         .context("로컬 중계를 열지 못했어요")?;
-    let b = daemon::bridge_for(base, &paths, &relay, acc).await?;
+    let updater = Arc::new(updater::Updater::new());
+    let b = daemon::bridge_for(base, &paths, &relay, &updater, acc).await?;
     let machine = device::machine_id(&paths.conf).await;
     let host = device::host_facts().await;
     if !daemon::wait_allowed(
         &b.pes,
         &daemon::device_info(&machine, &host, &b.pes.account.id),
         true,
+        &updater,
     )
     .await
     {
@@ -326,6 +329,7 @@ async fn real_main() -> Result<ExitCode> {
         machine,
         host: device::host_facts().await,
         busy: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        updater: Arc::new(updater::Updater::new()),
     });
     daemon::run(sh).await?;
     Ok(ExitCode::SUCCESS)

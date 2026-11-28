@@ -60,6 +60,11 @@ pub fn group(out: &Value, kind: Kind, def: Engine) -> Vec<(Engine, Vec<String>, 
 /// 밀린 채팅 · 다듬기를 처리한다 → 끝난 뒤 남은 수(채팅 다시 시도에 쓴다)
 pub async fn handle(b: &Bridge, kind: Kind, why: &str) -> Result<usize> {
     let out = b.pes.tool("pending_work", json!({})).await?;
+    if let Some(r) = crate::updater::Required::from_json(&out) {
+        // 판이 낮아 PES 가 일을 주지 않는다 — 안내 · 업데이터 부탁(같은 최소 판은 30분에 한 번)
+        b.updater.report(&b.pes, &r).await;
+        return Ok(0);
+    }
     if count(&out, kind) == 0 {
         return Ok(0);
     }

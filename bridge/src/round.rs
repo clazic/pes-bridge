@@ -22,6 +22,8 @@ pub struct Bridge {
     pub limits: Limits,
     pub vault: Vault,
     pub relay: Arc<Relay>,
+    /// 판이 낮을 때 업데이터에 「지금 확인」 부탁(컴퓨터에 하나)
+    pub updater: Arc<crate::updater::Updater>,
     /// pes_local 서버 — 일꾼(이 값)이 사라지면 함께 멈춘다
     pub _local_stop: crate::local::Stop,
 }
@@ -130,6 +132,11 @@ pub async fn handle(b: &Bridge, why: &str) -> Result<()> {
     let mut why = why.to_string();
     for _ in 0..8 {
         let mut out = b.pes.tool("pending_work", json!({})).await?;
+        if let Some(r) = crate::updater::Required::from_json(&out) {
+            // 판이 낮아 PES 가 일을 주지 않는다 — 안내 · 업데이터 부탁(같은 최소 판은 30분에 한 번)
+            b.updater.report(&b.pes, &r).await;
+            return Ok(());
+        }
         let n: usize = KINDS
             .iter()
             .map(|k| out.get(*k).and_then(Value::as_array).map_or(0, Vec::len))
