@@ -239,11 +239,10 @@ pub fn secrets_of(pool: &Pool) -> Vec<(String, String)> {
             (Some(k.key.as_str()), format!("__PES_KEY_{i}__")),
             (k.secret.as_deref(), format!("__PES_SECRET_{i}__")),
         ] {
-            if let Some(val) = val.filter(|x| x.len() >= 6) {
-                v.push((val.to_string(), ph.to_string()));
-                let e = enc_uri(val);
-                if e != val {
-                    v.push((e, ph));
+            if let Some(val) = val.filter(|x| x.len() >= crate::cli::MIN_SECRET) {
+                // 그대로 · 주소 꼴(대 · 소문자 %xx) · JSON 이스케이프 — 이 컴퓨터 키 지우기(cli::scrub_list)와 같은 꼴
+                for f in crate::cli::forms(val) {
+                    v.push((f, ph.to_string()));
                 }
             }
         }
@@ -791,6 +790,10 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("__PES_KEY_0__") && t.contains("__PES_SECRET_0__"));
+        // 소문자 주소 꼴 · JSON 의 \/ 이스케이프도(FIX-t23-t24-2 ticket-23 4)
+        let out = scrub_bytes(b"a=KEY%2bzero%2f123 b=KEY+zero\\/123", &s);
+        let t = String::from_utf8_lossy(&out);
+        assert_eq!(t, "a=__PES_KEY_0__ b=__PES_KEY_0__");
     }
 
     #[test]

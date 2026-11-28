@@ -166,6 +166,56 @@ pub fn check_args(tool: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// 지울 키 값의 가장 짧은 길이 — 이보다 짧으면 출력의 보통 글까지 지워진다
+pub const MIN_SECRET: usize = 4;
+
+/// 설정 값이 키로 보이나 — MIN_SECRET 자 이상, 빈칸 없음, 참 · 거짓 · 빈 값 낱말이 아님
+fn looks_secret(v: &str) -> bool {
+    v.len() >= MIN_SECRET
+        && !v.contains(char::is_whitespace)
+        && !["true", "false", "null", "none", "yes", "no"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+}
+
+/// 출력에 키가 나타날 수 있는 꼴들 — 그대로 · 주소 꼴(%XX · %xx, 두 가지 안전 글자 묶음) · JSON 이스케이프(\" \\ \/).
+/// cli::scrub_list(이 컴퓨터 키)와 relay::secrets_of(PES 키)가 함께 쓴다
+pub fn forms(k: &str) -> Vec<String> {
+    let mut v = vec![k.to_string()];
+    for safe in [&b"-_.~"[..], &b"-_.!~*'()"[..]] {
+        let up: String = k
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || safe.contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let low: String = k
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || safe.contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02x}")
+                }
+            })
+            .collect();
+        v.push(up);
+        v.push(low);
+    }
+    let json = serde_json::to_string(k).unwrap_or_default();
+    if let Some(inner) = json.get(1..json.len().saturating_sub(1)) {
+        v.push(inner.to_string());
+        v.push(inner.replace('/', "\\/"));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// 설정 파일 줄에서 키 같은 값을 뽑는다: "- 값"(목록) · "이름: 값" · "이름 = \"값\"" 에서 이름에 key · secret · token · oc 가 든 것
 fn values_from_text(text: &str, list_ok: bool) -> Vec<String> {
     let mut out = Vec::new();
@@ -189,7 +239,7 @@ fn values_from_text(text: &str, list_ok: bool) -> Vec<String> {
                 .trim()
                 .trim_matches(|c| c == '"' || c == '\'' || c == ',')
                 .trim();
-            if v.len() >= 6 && !v.contains(' ') {
+            if looks_secret(v) {
                 out.push(v.to_string());
             }
         }
@@ -205,7 +255,7 @@ fn json_values(v: &Value, out: &mut Vec<String>) {
                 match x {
                     Value::String(s)
                         if (k.contains("token") || k.contains("key") || k.contains("secret"))
-                            && s.len() >= 6 =>
+                            && looks_secret(s) =>
                     {
                         out.push(s.to_string())
                     }
@@ -294,29 +344,16 @@ pub fn missing_key(tool: &str, home: &Path) -> Option<String> {
 pub fn scrub_list(keys: &[String]) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for k in keys {
-        v.push(k.to_string());
-        let enc: String = k
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    char::from(b).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
-        if enc != *k {
-            v.push(enc);
-        }
+        v.extend(forms(k));
         if let Ok(d) = STANDARD.decode(k.as_bytes())
             && let Ok(s) = String::from_utf8(d)
             && s.len() >= 6
             && s.chars().all(|c| c.is_ascii_graphic())
         {
-            v.push(s);
+            v.extend(forms(&s));
         }
     }
-    v.retain(|x| x.len() >= 4);
+    v.retain(|x| x.len() >= MIN_SECRET);
     v.sort_by_key(|x| std::cmp::Reverse(x.len())); // 긴 것부터(짧은 것이 긴 것 안에 들 때)
     v.dedup();
     v
@@ -386,6 +423,41 @@ mod tests {
         ] {
             assert!(check_args("korean_law", &s(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// 출력에 섞인 키의 여러 꼴 — 소문자 %xx · JSON \/ 이스케이프 · 짧은 키(FIX-t23-t24-2 ticket-23 4)
+    #[test]
+    fn scrub_catches_encoded_and_short_forms() -> Result<(), Box<dyn std::error::Error>> {
+        let h = tempfile::tempdir()?;
+        std::fs::create_dir_all(h.path().join(".vworld"))?;
+        std::fs::write(
+            h.path().join(".vworld/config.toml"),
+            "[[keys]]\nkey = \"Ab+c/9=\"\n[[keys]]\nkey = \"VW5k\"\nuse_key = true\n",
+        )?;
+        let keys = local_keys("vworld", h.path());
+        assert!(
+            keys.contains(&"VW5k".to_string()),
+            "짧은 키도 찾아요: {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"true".to_string()),
+            "참 · 거짓 값은 키가 아니에요: {keys:?}"
+        );
+        let list = scrub_list(&keys);
+        for leak in [
+            "Ab+c/9=",
+            "Ab%2Bc%2F9%3D",
+            "Ab%2bc%2f9%3d",
+            "Ab+c\\/9=",
+            "VW5k",
+        ] {
+            let out = scrub(&format!("x={leak}&y=1"), &list);
+            assert!(
+                out.contains("(지움)") && !out.contains(leak),
+                "{leak} → {out}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
