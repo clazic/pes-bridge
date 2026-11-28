@@ -46,8 +46,7 @@ impl Artifact {
         let f = &self.file;
         let ok = !f.is_empty()
             && f.len() <= 200
-            && f
-                .chars()
+            && f.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
             && !f.starts_with('.');
         if ok {
@@ -69,10 +68,17 @@ pub fn platform_key() -> String {
 
 impl Manifest {
     pub fn parse(bytes: &[u8]) -> Result<Self, Fail> {
-        let v: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|e| Fail::new(Reason::BadManifest, format!("목록 파일을 읽지 못했어요: {e}")))?;
+        let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+            Fail::new(
+                Reason::BadManifest,
+                format!("목록 파일을 읽지 못했어요: {e}"),
+            )
+        })?;
         // 모르는 schema 는 본문을 더 읽기 전에 거른다(꼴이 달라도 이유를 바르게 남긴다)
-        let schema = v.get("schema").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let schema = v
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         if schema != u64::from(SCHEMA) {
             return Err(Fail::new(
                 Reason::SchemaUnknown,

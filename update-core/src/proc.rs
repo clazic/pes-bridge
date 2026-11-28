@@ -61,7 +61,9 @@ fn parse_etime(s: &str) -> Option<u64> {
     };
     let mut secs = 0u64;
     for part in rest.split(':') {
-        secs = secs.checked_mul(60)?.checked_add(part.parse::<u64>().ok()?)?;
+        secs = secs
+            .checked_mul(60)?
+            .checked_add(part.parse::<u64>().ok()?)?;
     }
     days.checked_mul(86_400)?.checked_add(secs)
 }
@@ -128,11 +130,17 @@ pub fn same_process(pid: u32, dir: &Path, info_written_at: u64) -> bool {
     }
     let out = String::from_utf8_lossy(&o.stdout);
     let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
-    let (Some(path), Some(started)) = (lines.next(), lines.next().and_then(|s| s.parse::<u64>().ok())) else {
+    let (Some(path), Some(started)) = (
+        lines.next(),
+        lines.next().and_then(|s| s.parse::<u64>().ok()),
+    ) else {
         return false;
     };
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let in_dir = canon(Path::new(path)).to_string_lossy().to_lowercase().starts_with(&canon(dir).to_string_lossy().to_lowercase());
+    let in_dir = canon(Path::new(path))
+        .to_string_lossy()
+        .to_lowercase()
+        .starts_with(&canon(dir).to_string_lossy().to_lowercase());
     in_dir && started <= info_written_at.saturating_add(5)
 }
 
@@ -143,7 +151,10 @@ pub fn running_exe(exe: &Path) -> Vec<u32> {
     let Ok(want) = std::fs::canonicalize(exe) else {
         return Vec::new();
     };
-    let Ok(o) = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+    let Ok(o) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+    else {
         return Vec::new();
     };
     let me = std::process::id();
@@ -192,7 +203,10 @@ mod tests {
     /// (재검수 6) ps 경과 시간이 터무니없이 커도 넘치지 않는다(None)
     #[test]
     fn etime_does_not_overflow() {
-        assert_eq!(parse_etime("1-02:03:04"), Some(86_400 + 2 * 3600 + 3 * 60 + 4));
+        assert_eq!(
+            parse_etime("1-02:03:04"),
+            Some(86_400 + 2 * 3600 + 3 * 60 + 4)
+        );
         assert_eq!(parse_etime("99999999999999999-00:00:01"), None);
     }
 }

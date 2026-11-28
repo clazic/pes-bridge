@@ -13,7 +13,11 @@ fn tmp_beside(dest: &Path) -> std::io::Result<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(dir.join(format!(".{name}.tmp-{}-{}", std::process::id(), rand::random::<u32>())))
+    Ok(dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    )))
 }
 
 /// 새 파일을 만든다. private 면 유닉스에서 만들 때부터 0600(만든 뒤 권한을 바꾸는 틈이 없게)
@@ -148,7 +152,11 @@ mod tests {
         assert_eq!(mode, 0o600, "만들자마자 {mode:o}");
         let q = d.path().join("u");
         let g = create_file(&q, false)?;
-        assert_ne!(g.metadata()?.permissions().mode() & 0o077, 0, "보통 파일은 umask 그대로");
+        assert_ne!(
+            g.metadata()?.permissions().mode() & 0o077,
+            0,
+            "보통 파일은 umask 그대로"
+        );
         Ok(())
     }
 }

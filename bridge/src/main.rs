@@ -130,7 +130,9 @@ async fn real_main() -> Result<ExitCode> {
         match pes_update_core::layout::Layout::from_env() {
             Some(l) => {
                 if let Err(e) = pes_update_core::control::serve(&ctrl, &l).await {
-                    line(&format!("제어 창구를 열지 못했어요 — {e:#} (업데이트는 이 판으로 미뤄져요)"));
+                    line(&format!(
+                        "제어 창구를 열지 못했어요 — {e:#} (업데이트는 이 판으로 미뤄져요)"
+                    ));
                 }
             }
             None => line("설치 폴더를 찾지 못해 제어 창구를 열지 않았어요"),
@@ -175,7 +177,10 @@ async fn real_main() -> Result<ExitCode> {
                 ctrl.set_state(pes_update_core::control::RunState::Offline);
                 let w = Duration::from_secs(600.min(5u64 << retry.min(7)));
                 retry += 1;
-                line(&format!("컴퓨터 확인 오류 — {e:#} ({}초 뒤 다시)", w.as_secs()));
+                line(&format!(
+                    "컴퓨터 확인 오류 — {e:#} ({}초 뒤 다시)",
+                    w.as_secs()
+                ));
                 w
             }
         };
@@ -256,7 +261,9 @@ async fn main() -> ExitCode {
     if let Some(l) = pes_update_core::layout::Layout::from_env()
         && let Err(e) = pes_update_core::control::remove_info(&l)
     {
-        line(&format!("제어 창구 기록(run/control.json)을 지우지 못했어요 — {e}"));
+        line(&format!(
+            "제어 창구 기록(run/control.json)을 지우지 못했어요 — {e}"
+        ));
     }
     code
 }

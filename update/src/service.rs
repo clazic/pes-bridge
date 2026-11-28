@@ -53,7 +53,10 @@ impl Service {
                 if o.status.success() {
                     Ok(())
                 } else {
-                    Err(format!("schtasks /Run 실패: {}", String::from_utf8_lossy(&o.stderr).trim()))
+                    Err(format!(
+                        "schtasks /Run 실패: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ))
                 }
             }
             Service::Keepalive => Ok(()),

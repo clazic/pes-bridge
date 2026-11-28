@@ -65,7 +65,8 @@ impl Layout {
         self.staged_dir(version).join(format!("pes-bridge{EXE}"))
     }
     pub fn staged_updater(&self, version: &str) -> PathBuf {
-        self.staged_dir(version).join(format!("pes-bridge-update{EXE}"))
+        self.staged_dir(version)
+            .join(format!("pes-bridge-update{EXE}"))
     }
     pub fn update_json(&self) -> PathBuf {
         self.state().join("update.json")

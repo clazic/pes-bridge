@@ -39,9 +39,15 @@ impl Log {
             "at": crate::now(), "run_id": self.run_id, "step": step, "from": from, "to": to,
             "result": result, "reason": reason, "detail": detail, "ms": ms as u64,
         });
-        eprintln!("[pes-bridge-update] {step} {result} {} {detail}", reason.unwrap_or(""));
+        eprintln!(
+            "[pes-bridge-update] {step} {result} {} {detail}",
+            reason.unwrap_or("")
+        );
         if let Err(e) = self.append(&line.to_string()) {
-            eprintln!("[pes-bridge-update] 로그를 쓰지 못했어요({}): {e}", self.path.display());
+            eprintln!(
+                "[pes-bridge-update] 로그를 쓰지 못했어요({}): {e}",
+                self.path.display()
+            );
         }
     }
 

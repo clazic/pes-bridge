@@ -29,7 +29,10 @@ impl Trust {
         let mut keys = Vec::new();
         for k in PRODUCTION_KEYS {
             keys.push(PublicKey::from_base64(k).map_err(|e| {
-                Fail::new(Reason::SigKeyUnknown, format!("박아 둔 공개 키를 읽지 못했어요: {e}"))
+                Fail::new(
+                    Reason::SigKeyUnknown,
+                    format!("박아 둔 공개 키를 읽지 못했어요: {e}"),
+                )
             })?);
         }
         Ok(Self { keys })
@@ -42,7 +45,10 @@ impl Trust {
         #[cfg(debug_assertions)]
         if let Ok(k) = std::env::var("PES_UPDATE_TEST_PUBKEY") {
             t.keys.push(PublicKey::from_base64(k.trim()).map_err(|e| {
-                Fail::new(Reason::SigKeyUnknown, format!("시험 공개 키를 읽지 못했어요: {e}"))
+                Fail::new(
+                    Reason::SigKeyUnknown,
+                    format!("시험 공개 키를 읽지 못했어요: {e}"),
+                )
             })?);
         }
         Ok(t)
@@ -53,7 +59,10 @@ impl Trust {
         let mut keys = Vec::new();
         for k in b64 {
             keys.push(PublicKey::from_base64(k).map_err(|e| {
-                Fail::new(Reason::SigKeyUnknown, format!("공개 키를 읽지 못했어요: {e}"))
+                Fail::new(
+                    Reason::SigKeyUnknown,
+                    format!("공개 키를 읽지 못했어요: {e}"),
+                )
             })?);
         }
         Ok(Self { keys })
@@ -103,7 +112,10 @@ impl Trust {
                 Err(SigError::UnexpectedKeyId) => {}
                 Err(e) => {
                     // 키는 맞는데 서명이 틀림 — 다른 키로 다시 보지 않는다
-                    return Err(Fail::new(Reason::SigBad, format!("서명이 맞지 않아요: {e}")));
+                    return Err(Fail::new(
+                        Reason::SigBad,
+                        format!("서명이 맞지 않아요: {e}"),
+                    ));
                 }
             }
         }

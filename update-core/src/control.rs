@@ -282,7 +282,11 @@ async fn exit(State(c): State<Arc<Control>>, h: HeaderMap) -> Response {
         return deny();
     }
     if !c.draining() {
-        return (StatusCode::CONFLICT, Json(json!({"ok": false, "error": "not_draining"}))).into_response();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "error": "not_draining"})),
+        )
+            .into_response();
     }
     c.exit_flag.store(true, Ordering::SeqCst);
     c.exit.notify_waiters();
@@ -382,7 +386,10 @@ impl Client {
             .await?;
         if r.status() == StatusCode::CONFLICT {
             let v: serde_json::Value = r.json().await.unwrap_or_default();
-            let n = v.get("busy").and_then(serde_json::Value::as_u64).unwrap_or(1);
+            let n = v
+                .get("busy")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
             return Ok(DrainResult::Busy(usize::try_from(n).unwrap_or(1)));
         }
         r.error_for_status()?;
@@ -491,10 +498,19 @@ mod tests {
         assert!(l.control_json().is_file());
         remove_info(&l)?;
         assert!(!l.control_json().is_file(), "자기 control.json 이 남음");
-        let other = ControlInfo { port: 1, token: "x".into(), pid: std::process::id().wrapping_add(1), version: "v".into(), started_at: 0 };
+        let other = ControlInfo {
+            port: 1,
+            token: "x".into(),
+            pid: std::process::id().wrapping_add(1),
+            version: "v".into(),
+            started_at: 0,
+        };
         crate::fsops::write_atomic(&l.control_json(), &serde_json::to_vec(&other)?, true)?;
         remove_info(&l)?;
-        assert!(l.control_json().is_file(), "다른 프로세스의 control.json 을 지움");
+        assert!(
+            l.control_json().is_file(),
+            "다른 프로세스의 control.json 을 지움"
+        );
         Ok(())
     }
 }

@@ -199,7 +199,10 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
         "/mcp/computer" => {
             if lock(&st).computer_down {
                 lock(&st).paths.push("/mcp/computer".to_string());
-                return jr(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "시험: PES 고장" }));
+                return jr(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "시험: PES 고장" }),
+                );
             }
             let allowed = !lock(&st).deny_computer;
             jr(
@@ -846,7 +849,10 @@ async fn control_ready_only_after_pes() -> R<()> {
     }
     let _ = child.kill().await;
     let h = seen.ok_or("제어 창구가 열리지 않았거나 컴퓨터 확인을 하지 않았어요")?;
-    assert_ne!(h.state, "ready", "PES 가 이 컴퓨터를 막았는데 준비됨으로 알림");
+    assert_ne!(
+        h.state, "ready",
+        "PES 가 이 컴퓨터를 막았는데 준비됨으로 알림"
+    );
     assert!(!h.live_connected);
 
     // 허용된 컴퓨터 — 준비됨 + 알림 붙음
@@ -865,12 +871,20 @@ async fn control_ready_only_after_pes() -> R<()> {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let _ = child2.kill().await;
-    assert!(ok.is_some(), "허용된 컴퓨터인데 준비됨 · 알림 붙음이 아님: {:?}", control_health(e2.home.path()).await);
+    assert!(
+        ok.is_some(),
+        "허용된 컴퓨터인데 준비됨 · 알림 붙음이 아님: {:?}",
+        control_health(e2.home.path()).await
+    );
     Ok(())
 }
 
 /// 컴퓨터 확인을 마친 뒤 제어 창구 상태를 잠깐 지켜본다(마지막으로 본 것)
-async fn state_after_check(e: &Env, want: &str, secs: u64) -> Option<pes_update_core::control::Health> {
+async fn state_after_check(
+    e: &Env,
+    want: &str,
+    secs: u64,
+) -> Option<pes_update_core::control::Health> {
     let t = Instant::now();
     let mut last = None;
     while t.elapsed() < Duration::from_secs(secs) {
@@ -897,11 +911,19 @@ async fn control_state_tells_why_not_ready() -> R<()> {
     lock(&e.st).live_down = true;
     let mut child = spawn_bridge(&e, "claude-code", false, false)?;
     let h = state_after_check(&e, "offline", 10).await;
-    assert_eq!(h.as_ref().map(|h| h.state.as_str()), Some("offline"), "알림에 못 붙었는데: {h:?}");
+    assert_eq!(
+        h.as_ref().map(|h| h.state.as_str()),
+        Some("offline"),
+        "알림에 못 붙었는데: {h:?}"
+    );
     lock(&e.st).live_down = false;
     let h2 = state_after_check(&e, "ready", 20).await;
     let _ = child.kill().await;
-    assert!(h2.as_ref().is_some_and(|h| h.state == "ready" && h.live_connected), "알림에 붙은 뒤 준비됨 아님: {h2:?}");
+    assert!(
+        h2.as_ref()
+            .is_some_and(|h| h.state == "ready" && h.live_connected),
+        "알림에 붙은 뒤 준비됨 아님: {h2:?}"
+    );
 
     // PES 가 막음 → blocked
     let e2 = fake_pes("claude-code", false).await?;
@@ -909,7 +931,11 @@ async fn control_state_tells_why_not_ready() -> R<()> {
     let mut c2 = spawn_bridge(&e2, "claude-code", false, false)?;
     let h3 = state_after_check(&e2, "blocked", 10).await;
     let _ = c2.kill().await;
-    assert_eq!(h3.as_ref().map(|h| h.state.as_str()), Some("blocked"), "막힌 컴퓨터: {h3:?}");
+    assert_eq!(
+        h3.as_ref().map(|h| h.state.as_str()),
+        Some("blocked"),
+        "막힌 컴퓨터: {h3:?}"
+    );
 
     // 컴퓨터 확인이 오류(PES 고장 · 끊김) → offline
     let e3 = fake_pes("claude-code", false).await?;
@@ -917,7 +943,11 @@ async fn control_state_tells_why_not_ready() -> R<()> {
     let mut c3 = spawn_bridge(&e3, "claude-code", false, false)?;
     let h4 = state_after_check(&e3, "offline", 10).await;
     let _ = c3.kill().await;
-    assert_eq!(h4.as_ref().map(|h| h.state.as_str()), Some("offline"), "PES 고장: {h4:?}");
+    assert_eq!(
+        h4.as_ref().map(|h| h.state.as_str()),
+        Some("offline"),
+        "PES 고장: {h4:?}"
+    );
     Ok(())
 }
 
@@ -936,7 +966,9 @@ fn build_info_names_trust() -> R<()> {
     let s = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "--build-info 실패: {s}");
     assert!(
-        s.starts_with("pes-bridge rust-") && s.contains(" trust=") && s.contains(" production_keys="),
+        s.starts_with("pes-bridge rust-")
+            && s.contains(" trust=")
+            && s.contains(" production_keys="),
         "빌드 정보 꼴: {s}"
     );
     Ok(())

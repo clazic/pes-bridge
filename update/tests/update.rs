@@ -24,7 +24,11 @@ mod t {
 
     /// 가짜 브리지. 모드: ok · live · busy(시작부터 바쁨) · die(바로 죽음) · notready · dielater · badver_cli(--version 틀림) · badver_health(제어 창구 판 틀림) · selftest_fail
     pub fn fake_bridge(ver: &str, mode: &str, rest: &[String]) -> i32 {
-        let shown = if mode == "badver_cli" { "rust-9.9.9".to_string() } else { format!("rust-{ver}") };
+        let shown = if mode == "badver_cli" {
+            "rust-9.9.9".to_string()
+        } else {
+            format!("rust-{ver}")
+        };
         if rest.iter().any(|a| a == "--version") {
             println!("{shown}");
             return 0;
@@ -35,18 +39,30 @@ mod t {
         if mode == "die" {
             return 1;
         }
-        let Ok(rt) = tokio::runtime::Runtime::new() else { return 3 };
+        let Ok(rt) = tokio::runtime::Runtime::new() else {
+            return 3;
+        };
         rt.block_on(async move {
-            let v = if mode == "badver_health" { "rust-7.7.7".to_string() } else { format!("rust-{ver}") };
+            let v = if mode == "badver_health" {
+                "rust-7.7.7".to_string()
+            } else {
+                format!("rust-{ver}")
+            };
             let ctrl = Control::new(&v);
-            let Some(l) = Layout::from_env() else { return 4 };
+            let Some(l) = Layout::from_env() else {
+                return 4;
+            };
             if control::serve(&ctrl, &l).await.is_err() {
                 return 5;
             }
             // offline: PES 에 닿지 않아 준비되지 않은 판(교체 순간 PES 가 끊김 흉내) — fake-pes-up 파일이 생기면 준비됨
             let pes_up = l.root.join("fake-pes-up");
             if mode == "offline" || mode == "blocked" {
-                ctrl.set_state(if mode == "offline" { RunState::Offline } else { RunState::Blocked });
+                ctrl.set_state(if mode == "offline" {
+                    RunState::Offline
+                } else {
+                    RunState::Blocked
+                });
                 // clone: Arc — PES 돌아옴 감시 작업이 같은 제어 상태를 쓴다
                 let c3 = Arc::clone(&ctrl);
                 tokio::spawn(async move {
@@ -103,7 +119,10 @@ mod t {
             let in_bin = me.contains("/bin/");
             if mode == "fail_in_bin_rm_prev" && in_bin {
                 // 되돌리기에 쓸 옛 업데이터를 지워 되돌리기 복사를 실패시킨다
-                let prev = Path::new(me).parent().and_then(Path::parent).map(|r| r.join("prev").join("pes-bridge-update"));
+                let prev = Path::new(me)
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|r| r.join("prev").join("pes-bridge-update"));
                 if let Some(p) = prev {
                     let _ = std::fs::remove_file(p);
                 }
@@ -117,7 +136,11 @@ mod t {
 
     fn script(kind: &str, ver: &str, mode: &str) -> Result<Vec<u8>> {
         let me = std::env::current_exe()?;
-        Ok(format!("#!/bin/sh\nexec '{}' {kind} {ver} {mode} \"$0\" \"$@\"\n", me.display()).into_bytes())
+        Ok(format!(
+            "#!/bin/sh\nexec '{}' {kind} {ver} {mode} \"$0\" \"$@\"\n",
+            me.display()
+        )
+        .into_bytes())
     }
 
     fn put_exe(p: &Path, bytes: &[u8]) -> Result<()> {
@@ -140,9 +163,15 @@ mod t {
 
     type Files = Arc<Mutex<HashMap<String, Item>>>;
 
-    async fn serve_file(State(f): State<Files>, AxPath(name): AxPath<String>, h: HeaderMap) -> Response {
+    async fn serve_file(
+        State(f): State<Files>,
+        AxPath(name): AxPath<String>,
+        h: HeaderMap,
+    ) -> Response {
         let item = f.lock().ok().and_then(|g| g.get(&name).cloned());
-        let Some(it) = item else { return StatusCode::NOT_FOUND.into_response() };
+        let Some(it) = item else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         let tag = format!("\"{}\"", hex::encode(&Sha256::digest(&it.body)[..8]));
         if it.status != 200 {
             let st = StatusCode::from_u16(it.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -221,15 +250,23 @@ mod t {
                 async move {
                     let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let tag = if n == 0 { "v2" } else { "v3" };
-                    (StatusCode::FOUND, [("location", format!("/rel/{tag}/{name}"))]).into_response()
+                    (
+                        StatusCode::FOUND,
+                        [("location", format!("/rel/{tag}/{name}"))],
+                    )
+                        .into_response()
                 }
             });
-            let rel = axum::routing::get(|State(f): State<Files>, AxPath((tag, name)): AxPath<(String, String)>, h: HeaderMap| async move {
-                if tag != "v2" {
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-                serve_file(State(f), AxPath(name), h).await
-            });
+            let rel = axum::routing::get(
+                |State(f): State<Files>,
+                 AxPath((tag, name)): AxPath<(String, String)>,
+                 h: HeaderMap| async move {
+                    if tag != "v2" {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    serve_file(State(f), AxPath(name), h).await
+                },
+            );
             let app = Router::new()
                 .route("/dl/{name}", axum::routing::get(serve_file))
                 .route("/latest/{name}", latest)
@@ -337,7 +374,12 @@ mod t {
             });
             let until = Instant::now() + Duration::from_secs(10);
             while Instant::now() < until {
-                if health(&l).await.is_some_and(|h| matches!(h.state.as_str(), "ready" | "starting" | "blocked" | "offline")) {
+                if health(&l).await.is_some_and(|h| {
+                    matches!(
+                        h.state.as_str(),
+                        "ready" | "starting" | "blocked" | "offline"
+                    )
+                }) {
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -354,7 +396,10 @@ mod t {
         }
 
         fn publish(&self, keys: &Keys, ver: &str, mode: &str, o: Pub) -> Result<()> {
-            let plat = o.platform.as_deref().map_or_else(platform_key, str::to_string);
+            let plat = o
+                .platform
+                .as_deref()
+                .map_or_else(platform_key, str::to_string);
             let bridge = script("fake-bridge", ver, mode)?;
             let (uver, umode) = o.updater.unwrap_or(("0.1.0", "ok"));
             let updater = script("fake-updater", uver, umode)?;
@@ -376,11 +421,21 @@ mod t {
             });
             let mut mbytes = serde_json::to_vec_pretty(&m)?;
             let kp = if o.other_key { &keys.other } else { &keys.main };
-            let comment = o.comment.unwrap_or_else(|| format!("pes-bridge {ver} {channel}"));
-            let sig = minisign::sign(Some(&kp.pk), &kp.sk, std::io::Cursor::new(&mbytes), Some(&comment), None)
-                .map_err(|e| anyhow!("서명 실패: {e}"))?;
+            let comment = o
+                .comment
+                .unwrap_or_else(|| format!("pes-bridge {ver} {channel}"));
+            let sig = minisign::sign(
+                Some(&kp.pk),
+                &kp.sk,
+                std::io::Cursor::new(&mbytes),
+                Some(&comment),
+                None,
+            )
+            .map_err(|e| anyhow!("서명 실패: {e}"))?;
             if o.tamper {
-                mbytes = String::from_utf8(mbytes)?.replace("시험", "변조").into_bytes();
+                mbytes = String::from_utf8(mbytes)?
+                    .replace("시험", "변조")
+                    .into_bytes();
             }
             self.put("manifest.json", if o.status500 { 500 } else { 200 }, mbytes)?;
             self.put("manifest.json.minisig", 200, sig.to_string().into_bytes())?;
@@ -393,7 +448,12 @@ mod t {
             Ok(())
         }
 
-        async fn updater(&self, args: &[&str], extra: &[(&str, &str)], with_key: bool) -> Result<(i32, String)> {
+        async fn updater(
+            &self,
+            args: &[&str],
+            extra: &[(&str, &str)],
+            with_key: bool,
+        ) -> Result<(i32, String)> {
             let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge-update"));
             c.kill_on_drop(true);
             c.args(args)
@@ -415,7 +475,10 @@ mod t {
                 c.env(k, v);
             }
             let o = c.output().await?;
-            Ok((o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).into_owned()))
+            Ok((
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            ))
         }
 
         async fn check(&self) -> Result<(i32, String)> {
@@ -425,11 +488,14 @@ mod t {
         /// PES 에 닿는 확인(PES_BASE = 가짜 배포 서버 — 아무 답이나 오면 닿는 것). 준비되지 못한 판을 판 탓으로 보는 시험에 쓴다
         async fn check_pes_up(&self) -> Result<(i32, String)> {
             let base = self.base.to_string();
-            self.updater(&["check", "--now"], &[("PES_BASE", &base)], true).await
+            self.updater(&["check", "--now"], &[("PES_BASE", &base)], true)
+                .await
         }
 
         fn state(&self) -> Result<Value> {
-            Ok(serde_json::from_slice(&std::fs::read(self.layout().update_json())?)?)
+            Ok(serde_json::from_slice(&std::fs::read(
+                self.layout().update_json(),
+            )?)?)
         }
 
         fn bad(&self) -> Value {
@@ -440,13 +506,21 @@ mod t {
         }
 
         async fn bin_version(&self) -> Result<String> {
-            let o = pes_update_core::proc::run_capture(&self.layout().bridge_bin(), &["--version"], Duration::from_secs(10)).await?;
+            let o = pes_update_core::proc::run_capture(
+                &self.layout().bridge_bin(),
+                &["--version"],
+                Duration::from_secs(10),
+            )
+            .await?;
             Ok(o.stdout.trim().to_string())
         }
 
         fn last_event(&self) -> Result<Value> {
             let s = self.state()?;
-            s["events"].as_array().and_then(|a| a.last().cloned()).ok_or_else(|| anyhow!("사건 없음: {s}"))
+            s["events"]
+                .as_array()
+                .and_then(|a| a.last().cloned())
+                .ok_or_else(|| anyhow!("사건 없음: {s}"))
         }
     }
 
@@ -480,59 +554,139 @@ mod t {
         e.publish(k, "0.2.0", "ok", Pub::default())?;
         let (code, err) = e.check().await?;
         ensure(code == 0, &format!("종료 코드 {code}: {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
         let l = e.layout();
         let prev = std::fs::read_to_string(l.prev_bridge())?;
         ensure(prev.contains("fake-bridge 0.1.0"), "prev/ 에 옛 판이 없음")?;
         let s = e.state()?;
         ensure(s["phase"] == "done", &format!("phase {}", s["phase"]))?;
-        ensure(e.last_event()?["kind"] == "installed", "installed 사건 없음")?;
-        ensure(running_version(&l).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌고 있지 않음")?;
+        ensure(
+            e.last_event()?["kind"] == "installed",
+            "installed 사건 없음",
+        )?;
+        ensure(
+            running_version(&l).await.as_deref() == Some("rust-0.2.0"),
+            "새 판이 돌고 있지 않음",
+        )?;
         ensure(!l.staging().exists(), "staging 이 남음")?;
         // 같은 목록으로 다시 돌면(ETag 304) 할 일 없음
         let (code2, err2) = e.check().await?;
-        ensure(code2 == 0 && err2.contains("not_newer"), &format!("두 번째: {code2} {err2}"))?;
+        ensure(
+            code2 == 0 && err2.contains("not_newer"),
+            &format!("두 번째: {code2} {err2}"),
+        )?;
         Ok(())
     }
 
     async fn expect_refused(e: &Env, reason: &str) -> Result<()> {
         let (code, err) = e.check().await?;
-        ensure(err.contains(reason), &format!("이유 {reason} 가 없음 (코드 {code}): {err}"))?;
+        ensure(
+            err.contains(reason),
+            &format!("이유 {reason} 가 없음 (코드 {code}): {err}"),
+        )?;
         ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 바뀜")?;
-        ensure(!e.layout().staged_bridge("0.2.0").exists(), "staging 에 받은 파일이 남음")?;
-        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), "옛 판이 계속 돌지 않음")?;
+        ensure(
+            !e.layout().staged_bridge("0.2.0").exists(),
+            "staging 에 받은 파일이 남음",
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"),
+            "옛 판이 계속 돌지 않음",
+        )?;
         Ok(())
     }
 
     async fn u02_bad_sig(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
-        e.publish(k, "0.2.0", "ok", Pub { tamper: true, ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                tamper: true,
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "sig_bad").await?;
         ensure(!e.layout().staging().exists(), "staging 이 있음")?;
         let ev = e.last_event()?;
-        ensure(ev["kind"] == "sig_failed" && ev["reason"] == "sig_bad", &format!("사건 {ev}"))?;
+        ensure(
+            ev["kind"] == "sig_failed" && ev["reason"] == "sig_bad",
+            &format!("사건 {ev}"),
+        )?;
         Ok(())
     }
 
     async fn u03_key_and_comment(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
-        e.publish(k, "0.2.0", "ok", Pub { other_key: true, ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                other_key: true,
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "sig_key_unknown").await?;
-        e.publish(k, "0.2.0", "ok", Pub { comment: Some("pes-bridge 0.9.0 stable".into()), ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                comment: Some("pes-bridge 0.9.0 stable".into()),
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "sig_comment_mismatch").await?;
         // 12. 서명 · 주석이 맞아도 채널이 stable 이 아니면 받지 않는다
-        e.publish(k, "0.2.0", "ok", Pub { channel: Some("beta"), ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                channel: Some("beta"),
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "channel_mismatch").await?;
         Ok(())
     }
 
     async fn u04_hash_size_net(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
-        e.publish(k, "0.2.0", "ok", Pub { sha_wrong: true, ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                sha_wrong: true,
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "hash_mismatch").await?;
-        e.publish(k, "0.2.0", "ok", Pub { size_short: true, ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                size_short: true,
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "size_mismatch").await?;
-        e.publish(k, "0.2.0", "ok", Pub { status500: true, ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                status500: true,
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "net").await?;
         Ok(())
     }
@@ -548,11 +702,35 @@ mod t {
 
     async fn u06_platform_schema(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
-        e.publish(k, "0.2.0", "ok", Pub { platform: Some("plan9-mips".into()), ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                platform: Some("plan9-mips".into()),
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "no_platform").await?;
-        e.publish(k, "0.2.0", "ok", Pub { schema: Some(2), ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                schema: Some(2),
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "schema_unknown").await?;
-        e.publish(k, "0.2.0", "ok", Pub { updater_min: Some("9.0.0".into()), ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                updater_min: Some("9.0.0".into()),
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "updater_too_old").await?;
         Ok(())
     }
@@ -564,16 +742,28 @@ mod t {
         tokio::time::sleep(Duration::from_millis(400)).await;
         e.publish(k, "0.2.0", "ok", Pub::default())?;
         let (code, err) = e.check().await?;
-        ensure(code == 2 && err.contains("busy"), &format!("바쁨이 아님: {code} {err}"))?;
+        ensure(
+            code == 2 && err.contains("busy"),
+            &format!("바쁨이 아님: {code} {err}"),
+        )?;
         ensure(e.state()?["phase"] == "waiting_idle", "waiting_idle 아님")?;
-        ensure(e.layout().staged_bridge("0.2.0").is_file(), "받아 둔 파일 없음")?;
+        ensure(
+            e.layout().staged_bridge("0.2.0").is_file(),
+            "받아 둔 파일 없음",
+        )?;
         ensure(e.bin_version().await? == "rust-0.1.0", "바쁜데 bin 이 바뀜")?;
         std::fs::remove_file(&busy)?;
         tokio::time::sleep(Duration::from_millis(400)).await;
         let (code2, err2) = e.updater(&["apply"], &[], true).await?;
         ensure(code2 == 0, &format!("apply: {code2} {err2}"))?;
-        ensure(err2.contains("받아 둔 파일을 다시 확인"), "staging 을 다시 쓰지 않음")?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "apply 뒤 새 판 아님")?;
+        ensure(
+            err2.contains("받아 둔 파일을 다시 확인"),
+            "staging 을 다시 쓰지 않음",
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "apply 뒤 새 판 아님",
+        )?;
         Ok(())
     }
 
@@ -581,26 +771,52 @@ mod t {
         let e = Env::new(k, "ok").await?;
         e.publish(k, "0.2.0", mode, Pub::default())?;
         let (code, err) = e.check_pes_up().await?;
-        ensure(code == 1 && err.contains(reason), &format!("{mode}: 코드 {code}, 이유 {reason} 없음: {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.1.0", &format!("{mode}: bin 이 옛 판으로 돌아오지 않음"))?;
-        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), &format!("{mode}: 옛 판이 돌고 있지 않음"))?;
+        ensure(
+            code == 1 && err.contains(reason),
+            &format!("{mode}: 코드 {code}, 이유 {reason} 없음: {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            &format!("{mode}: bin 이 옛 판으로 돌아오지 않음"),
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"),
+            &format!("{mode}: 옛 판이 돌고 있지 않음"),
+        )?;
         let bad = e.bad();
-        ensure(bad["0.2.0"]["reason"] == reason, &format!("{mode}: bad-versions {bad}"))?;
+        ensure(
+            bad["0.2.0"]["reason"] == reason,
+            &format!("{mode}: bad-versions {bad}"),
+        )?;
         // 다음 실행은 같은 판을 다시 시도하지 않는다
         let (code2, err2) = e.check().await?;
-        ensure(code2 == 0 && err2.contains("bad_version"), &format!("{mode}: 다시 시도함 {code2} {err2}"))?;
+        ensure(
+            code2 == 0 && err2.contains("bad_version"),
+            &format!("{mode}: 다시 시도함 {code2} {err2}"),
+        )?;
         Ok(e)
     }
 
     async fn u08_broken_new(k: &Keys) -> Result<()> {
-        for (mode, reason) in [("die", "not_ready"), ("badver_health", "wrong_version"), ("notready", "not_ready"), ("dielater", "crashed")] {
+        for (mode, reason) in [
+            ("die", "not_ready"),
+            ("badver_health", "wrong_version"),
+            ("notready", "not_ready"),
+            ("dielater", "crashed"),
+        ] {
             let e = broken(k, mode, reason).await?;
             if mode != "die" {
                 continue;
             }
             let ev = e.last_event()?;
-            ensure(ev["kind"] == "rolled_back", &format!("rolled_back 사건 없음 {ev}"))?;
-            ensure(e.state()?["phase"] == "rolled_back", "phase rolled_back 아님")?;
+            ensure(
+                ev["kind"] == "rolled_back",
+                &format!("rolled_back 사건 없음 {ev}"),
+            )?;
+            ensure(
+                e.state()?["phase"] == "rolled_back",
+                "phase rolled_back 아님",
+            )?;
         }
         // 미리 띄우기 실패는 교체 전에 거른다(옛 프로세스 그대로)
         for mode in ["badver_cli", "selftest_fail"] {
@@ -608,9 +824,18 @@ mod t {
             let pid0 = health(&e.layout()).await.map(|h| h.pid);
             e.publish(k, "0.2.0", mode, Pub::default())?;
             let (code, err) = e.check().await?;
-            ensure(code == 1 && err.contains("trial_failed"), &format!("{mode}: {code} {err}"))?;
-            ensure(health(&e.layout()).await.map(|h| h.pid) == pid0, &format!("{mode}: 옛 프로세스가 바뀜"))?;
-            ensure(e.bad()["0.2.0"]["reason"] == "trial_failed", &format!("{mode}: bad-versions"))?;
+            ensure(
+                code == 1 && err.contains("trial_failed"),
+                &format!("{mode}: {code} {err}"),
+            )?;
+            ensure(
+                health(&e.layout()).await.map(|h| h.pid) == pid0,
+                &format!("{mode}: 옛 프로세스가 바뀜"),
+            )?;
+            ensure(
+                e.bad()["0.2.0"]["reason"] == "trial_failed",
+                &format!("{mode}: bad-versions"),
+            )?;
         }
         Ok(())
     }
@@ -620,13 +845,21 @@ mod t {
         let e = Env::new(k, "live").await?;
         e.publish(k, "0.2.0", "ok", Pub::default())?;
         let base = e.base.to_string();
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_BASE", &base)], true).await?;
-        ensure(code == 1 && err.contains("no_live"), &format!("no_live 아님: {code} {err}"))?;
+        let (code, err) = e
+            .updater(&["check", "--now"], &[("PES_BASE", &base)], true)
+            .await?;
+        ensure(
+            code == 1 && err.contains("no_live"),
+            &format!("no_live 아님: {code} {err}"),
+        )?;
         // PES 에 닿지 않으면 새 판 탓으로 보지 않는다
         let e2 = Env::new(k, "live").await?;
         e2.publish(k, "0.2.0", "ok", Pub::default())?;
         let (code2, err2) = e2.check().await?;
-        ensure(code2 == 0 && err2.contains("확인 못 함"), &format!("PES 없음 예외: {code2} {err2}"))?;
+        ensure(
+            code2 == 0 && err2.contains("확인 못 함"),
+            &format!("PES 없음 예외: {code2} {err2}"),
+        )?;
         Ok(())
     }
 
@@ -635,11 +868,29 @@ mod t {
         let e = Env::new_with(k, "ok", true).await?;
         e.publish(k, "0.2.0", "notready", Pub::default())?;
         let base = e.base.to_string();
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_SERVICE", "keepalive"), ("PES_BASE", &base)], true).await?;
-        ensure(code == 1 && err.contains("not_ready"), &format!("not_ready 되돌림 아님: {code} {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 옛 판으로 돌아오지 않음")?;
-        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), &format!("관리자가 옛 판을 켜지 않음(새 판이 다시 켜짐): {err}"))?;
-        ensure(e.state()?["phase"] == "rolled_back", &format!("phase {}", e.state()?["phase"]))?;
+        let (code, err) = e
+            .updater(
+                &["check", "--now"],
+                &[("PES_UPDATE_SERVICE", "keepalive"), ("PES_BASE", &base)],
+                true,
+            )
+            .await?;
+        ensure(
+            code == 1 && err.contains("not_ready"),
+            &format!("not_ready 되돌림 아님: {code} {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            "bin 이 옛 판으로 돌아오지 않음",
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"),
+            &format!("관리자가 옛 판을 켜지 않음(새 판이 다시 켜짐): {err}"),
+        )?;
+        ensure(
+            e.state()?["phase"] == "rolled_back",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
         ensure(e.bad()["0.2.0"]["reason"] == "not_ready", "bad-versions")?;
         Ok(())
     }
@@ -652,7 +903,10 @@ mod t {
         e.url = format!("{}latest/manifest.json", e.base);
         let (code, err) = e.check().await?;
         ensure(code == 0, &format!("{code} {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
         Ok(())
     }
 
@@ -669,14 +923,35 @@ mod t {
         for phase in ["draining", "swapped", "health_wait"] {
             let e = Env::new(k, "ok").await?;
             e.publish(k, "0.2.0", "ok", Pub::default())?;
-            let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", phase)], true).await?;
-            ensure(code == 9, &format!("{phase}: 시험 멈춤이 안 됨 {code} {err}"))?;
+            let (code, err) = e
+                .updater(
+                    &["check", "--now"],
+                    &[("PES_UPDATE_TEST_CRASH_AT", phase)],
+                    true,
+                )
+                .await?;
+            ensure(
+                code == 9,
+                &format!("{phase}: 시험 멈춤이 안 됨 {code} {err}"),
+            )?;
             let (code2, err2) = e.check().await?;
             ensure(code2 == 0, &format!("{phase}: 정리 실행 {code2} {err2}"))?;
-            ensure(err2.contains("recover"), &format!("{phase}: 정리하지 않음 {err2}"))?;
-            ensure(e.bin_version().await? == "rust-0.2.0", &format!("{phase}: bin 이 새 판이 아님"))?;
-            ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"), &format!("{phase}: 새 판이 돌지 않음"))?;
-            ensure(e.state()?["phase"] == "done", &format!("{phase}: done 아님"))?;
+            ensure(
+                err2.contains("recover"),
+                &format!("{phase}: 정리하지 않음 {err2}"),
+            )?;
+            ensure(
+                e.bin_version().await? == "rust-0.2.0",
+                &format!("{phase}: bin 이 새 판이 아님"),
+            )?;
+            ensure(
+                running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"),
+                &format!("{phase}: 새 판이 돌지 않음"),
+            )?;
+            ensure(
+                e.state()?["phase"] == "done",
+                &format!("{phase}: done 아님"),
+            )?;
         }
         Ok(())
     }
@@ -684,13 +959,20 @@ mod t {
     async fn u11_lock(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
         e.publish(k, "0.2.0", "ok", Pub::default())?;
-        let g = pes_update_core::lock::try_lock(&e.layout().lock_file())?.ok_or_else(|| anyhow!("잠금 못 잡음"))?;
+        let g = pes_update_core::lock::try_lock(&e.layout().lock_file())?
+            .ok_or_else(|| anyhow!("잠금 못 잡음"))?;
         let (code, err) = e.check().await?;
-        ensure(code == 0 && err.contains("locked"), &format!("잠금 무시: {code} {err}"))?;
+        ensure(
+            code == 0 && err.contains("locked"),
+            &format!("잠금 무시: {code} {err}"),
+        )?;
         ensure(e.bin_version().await? == "rust-0.1.0", "잠금 중에 바뀜")?;
         drop(g);
         let (code2, _) = e.check().await?;
-        ensure(code2 == 0 && e.bin_version().await? == "rust-0.2.0", "잠금 풀린 뒤 설치 안 됨")?;
+        ensure(
+            code2 == 0 && e.bin_version().await? == "rust-0.2.0",
+            "잠금 풀린 뒤 설치 안 됨",
+        )?;
         Ok(())
     }
 
@@ -700,57 +982,116 @@ mod t {
         let trust = Trust::from_keys(&[&e.pk]).map_err(|f| anyhow!("{f}"))?;
         // 업데이터가 서명을 확인해 남긴 목록(state/) 을 브리지가 쓴다
         let cache = |e: &Env, uver: &'static str, umode: &'static str| -> Result<()> {
-            e.publish(k, "0.1.0", "ok", Pub { updater: Some((uver, umode)), ..Pub::default() })?;
+            e.publish(
+                k,
+                "0.1.0",
+                "ok",
+                Pub {
+                    updater: Some((uver, umode)),
+                    ..Pub::default()
+                },
+            )?;
             let g = e.files.lock().map_err(|_| anyhow!("잠금"))?;
             let m = g.get("manifest.json").ok_or_else(|| anyhow!("목록 없음"))?;
-            let s = g.get("manifest.json.minisig").ok_or_else(|| anyhow!("서명 없음"))?;
+            let s = g
+                .get("manifest.json.minisig")
+                .ok_or_else(|| anyhow!("서명 없음"))?;
             std::fs::create_dir_all(l.state())?;
             std::fs::write(l.manifest_cache(), &m.body)?;
             std::fs::write(l.manifest_sig_cache(), &s.body)?;
             Ok(())
         };
         cache(&e, "0.2.0", "ok")?;
-        let o = update_updater(&l, &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
-        ensure(o == UpdaterOutcome::Updated { from: "0.1.0".into(), to: "0.2.0".into() }, &format!("{o:?}"))?;
-        ensure(std::fs::read_to_string(l.prev_updater())?.contains("fake-updater 0.1.0"), "prev 에 옛 업데이터 없음")?;
-        let again = update_updater(&l, &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
-        ensure(again == UpdaterOutcome::NotNeeded, &format!("같은 판인데 {again:?}"))?;
+        let o = update_updater(&l, &trust, &e.url)
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
+        ensure(
+            o == UpdaterOutcome::Updated {
+                from: "0.1.0".into(),
+                to: "0.2.0".into(),
+            },
+            &format!("{o:?}"),
+        )?;
+        ensure(
+            std::fs::read_to_string(l.prev_updater())?.contains("fake-updater 0.1.0"),
+            "prev 에 옛 업데이터 없음",
+        )?;
+        let again = update_updater(&l, &trust, &e.url)
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
+        ensure(
+            again == UpdaterOutcome::NotNeeded,
+            &format!("같은 판인데 {again:?}"),
+        )?;
         // bin 에 들어간 뒤 --self-test 실패 → 옛 업데이터로
         cache(&e, "0.3.0", "fail_in_bin")?;
-        let o2 = update_updater(&l, &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
-        ensure(matches!(o2, UpdaterOutcome::RolledBack { .. }), &format!("{o2:?}"))?;
-        ensure(std::fs::read_to_string(l.updater_bin())?.contains("fake-updater 0.2.0"), "되돌린 업데이터가 0.2.0 이 아님")?;
+        let o2 = update_updater(&l, &trust, &e.url)
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
+        ensure(
+            matches!(o2, UpdaterOutcome::RolledBack { .. }),
+            &format!("{o2:?}"),
+        )?;
+        ensure(
+            std::fs::read_to_string(l.updater_bin())?.contains("fake-updater 0.2.0"),
+            "되돌린 업데이터가 0.2.0 이 아님",
+        )?;
         // 14. 되돌리기 복사가 실패하면 실패로 돌려준다(되돌렸다고 하지 않는다)
         cache(&e, "0.3.1", "fail_in_bin_rm_prev")?;
         let o2b = update_updater(&l, &trust, &e.url).await;
-        ensure(matches!(&o2b, Err(f) if f.reason.code() == "swap_failed"), &format!("되돌리기 실패를 성공으로: {o2b:?}"))?;
+        ensure(
+            matches!(&o2b, Err(f) if f.reason.code() == "swap_failed"),
+            &format!("되돌리기 실패를 성공으로: {o2b:?}"),
+        )?;
         // 다음 시험을 위해 bin 을 0.2.0 으로
         put_exe(&l.updater_bin(), &script("fake-updater", "0.2.0", "ok")?)?;
         // 미리 띄우기 실패는 넣지 않는다
         cache(&e, "0.4.0", "selftest_fail")?;
         let o3 = update_updater(&l, &trust, &e.url).await;
-        ensure(matches!(&o3, Err(f) if f.reason.code() == "trial_failed"), &format!("{o3:?}"))?;
+        ensure(
+            matches!(&o3, Err(f) if f.reason.code() == "trial_failed"),
+            &format!("{o3:?}"),
+        )?;
         // 업데이터가 돌고 있으면(잠금) 다음에
         cache(&e, "0.5.0", "ok")?;
-        let g = pes_update_core::lock::try_lock(&l.lock_file())?.ok_or_else(|| anyhow!("잠금 못 잡음"))?;
-        let o4 = update_updater(&l, &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
+        let g = pes_update_core::lock::try_lock(&l.lock_file())?
+            .ok_or_else(|| anyhow!("잠금 못 잡음"))?;
+        let o4 = update_updater(&l, &trust, &e.url)
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
         ensure(o4 == UpdaterOutcome::Locked, &format!("{o4:?}"))?;
         drop(g);
         // 서명이 틀린 목록이면 업데이터를 바꾸지 않는다
         std::fs::write(l.manifest_cache(), b"{\"schema\":1}")?;
         let o5 = update_updater(&l, &trust, &e.url).await;
-        ensure(matches!(&o5, Err(f) if f.reason.code() == "sig_bad"), &format!("{o5:?}"))?;
+        ensure(
+            matches!(&o5, Err(f) if f.reason.code() == "sig_bad"),
+            &format!("{o5:?}"),
+        )?;
         Ok(())
     }
 
     async fn u14_needs_reinstall(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
-        e.publish(k, "0.2.0", "ok", Pub { needs_reinstall: true, ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                needs_reinstall: true,
+                ..Pub::default()
+            },
+        )?;
         expect_refused(&e, "needs_reinstall").await?;
-        ensure(e.last_event()?["kind"] == "needs_reinstall", "안내 사건 없음")?;
+        ensure(
+            e.last_event()?["kind"] == "needs_reinstall",
+            "안내 사건 없음",
+        )?;
         // 하루 한 번만 올린다
         expect_refused(&e, "needs_reinstall").await?;
-        let n = e.state()?["events"].as_array().map_or(0, |a| a.iter().filter(|v| v["kind"] == "needs_reinstall").count());
+        let n = e.state()?["events"].as_array().map_or(0, |a| {
+            a.iter().filter(|v| v["kind"] == "needs_reinstall").count()
+        });
         ensure(n == 1, &format!("안내가 {n}번"))?;
         Ok(())
     }
@@ -761,32 +1102,60 @@ mod t {
         e.publish(k, "0.2.0", "ok", Pub::default())?;
         let (m, s) = {
             let g = e.files.lock().map_err(|_| anyhow!("잠금"))?;
-            let m = g.get("manifest.json").map(|i| i.body.to_vec()).unwrap_or_default();
-            let s = g.get("manifest.json.minisig").map(|i| i.body.to_vec()).unwrap_or_default();
+            let m = g
+                .get("manifest.json")
+                .map(|i| i.body.to_vec())
+                .unwrap_or_default();
+            let s = g
+                .get("manifest.json.minisig")
+                .map(|i| i.body.to_vec())
+                .unwrap_or_default();
             (m, s)
         };
         let prod = Trust::production().map_err(|f| anyhow!("{f}"))?;
         let r = prod.verify(&m, &String::from_utf8(s)?);
-        ensure(matches!(&r, Err(f) if matches!(f.reason.code(), "sig_key_unknown" | "no_trust_keys")), "운영 확인기가 시험 서명을 받음")?;
+        ensure(
+            matches!(&r, Err(f) if matches!(f.reason.code(), "sig_key_unknown" | "no_trust_keys")),
+            "운영 확인기가 시험 서명을 받음",
+        )?;
         // 11. 믿는 키가 하나도 없는 빌드(시험 키를 주지 않은 실행)는 목록을 받지도 않고 no_trust_keys 로 건너뛴다 — PES 사건도 남기지 않는다
         let (code, err) = e.updater(&["check", "--now"], &[], false).await?;
-        ensure(code == 0 && err.contains("no_trust_keys"), &format!("{code} {err}"))?;
+        ensure(
+            code == 0 && err.contains("no_trust_keys"),
+            &format!("{code} {err}"),
+        )?;
         ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 바뀜")?;
-        let n = e.state().map(|s| s["events"].as_array().map_or(0, Vec::len)).unwrap_or(0);
+        let n = e
+            .state()
+            .map(|s| s["events"].as_array().map_or(0, Vec::len))
+            .unwrap_or(0);
         ensure(n == 0, &format!("키 0개인데 사건 {n}개"))?;
         Ok(())
     }
 
     async fn u16_no_secrets(k: &Keys) -> Result<()> {
         let e = Env::new(k, "ok").await?;
-        let token = control::read_info(&e.layout()).map(|i| i.token).unwrap_or_default();
+        let token = control::read_info(&e.layout())
+            .map(|i| i.token)
+            .unwrap_or_default();
         e.publish(k, "0.2.0", "die", Pub::default())?;
         let _ = e.check().await?;
-        let sk = k.main.sk.to_box(None).map_err(|x| anyhow!("{x}"))?.to_string();
+        let sk = k
+            .main
+            .sk
+            .to_box(None)
+            .map_err(|x| anyhow!("{x}"))?
+            .to_string();
         let sk_head = sk.lines().next().unwrap_or_default().to_string();
         let sk_line = sk.lines().nth(1).unwrap_or_default().to_string();
         let mut bad = Vec::new();
-        for f in [e.layout().update_json(), e.layout().bad_versions(), e.layout().state().join("update.log"), e.layout().manifest_cache(), e.layout().manifest_sig_cache()] {
+        for f in [
+            e.layout().update_json(),
+            e.layout().bad_versions(),
+            e.layout().state().join("update.log"),
+            e.layout().manifest_cache(),
+            e.layout().manifest_sig_cache(),
+        ] {
             let t = std::fs::read_to_string(&f).with_context(|| format!("{} 읽기", f.display()))?;
             if !token.is_empty() && t.contains(&token) {
                 bad.push(format!("{}: 제어 토큰", f.display()));
@@ -794,7 +1163,9 @@ mod t {
             if !sk_line.is_empty() && t.contains(&sk_line) {
                 bad.push(format!("{}: 비밀 키", f.display()));
             }
-            if !sk_head.is_empty() && t.contains(&sk_head) || t.contains(&["minisign encrypted ", "secret key"].concat()) {
+            if !sk_head.is_empty() && t.contains(&sk_head)
+                || t.contains(&["minisign encrypted ", "secret key"].concat())
+            {
                 bad.push(format!("{}: 비밀 키 꼴", f.display()));
             }
         }
@@ -804,15 +1175,23 @@ mod t {
 
     /// 서명 비밀 키를 저장소에 두지 않는다(설계 6-4) — minisign 비밀 키 첫 줄 꼴이 저장소 파일에 없어야 한다
     async fn repo_no_secret_key(_k: &Keys) -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| anyhow!("저장소 뿌리"))?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or_else(|| anyhow!("저장소 뿌리"))?;
         // 비밀 키 파일 첫 줄 꼴(암호 걸림 · 안 걸림). 서명 파일의 「signature from minisign secret key」 는 비밀이 아니다
-        let pats = [["untrusted comment: minisign encrypted ", "secret key"].concat(), ["untrusted comment: minisign ", "secret key"].concat()];
+        let pats = [
+            ["untrusted comment: minisign encrypted ", "secret key"].concat(),
+            ["untrusted comment: minisign ", "secret key"].concat(),
+        ];
         let mut stack = vec![root.to_path_buf()];
         let mut hits = Vec::new();
         while let Some(d) = stack.pop() {
             for ent in std::fs::read_dir(&d)? {
                 let p = ent?.path();
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 if name == "target" || name == ".git" || name == "node_modules" {
                     continue;
                 }
@@ -825,33 +1204,63 @@ mod t {
                 }
             }
         }
-        ensure(hits.is_empty(), &format!("비밀 키 꼴이 저장소에 있음: {hits:?}"))
+        ensure(
+            hits.is_empty(),
+            &format!("비밀 키 꼴이 저장소에 있음: {hits:?}"),
+        )
     }
 
     /// 2. 배포 검사 스크립트 — 시험 빌드(trust=test)나 운영 키 0개 빌드는 내보내지 않는다
     async fn release_check_script(_k: &Keys) -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| anyhow!("저장소 뿌리"))?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or_else(|| anyhow!("저장소 뿌리"))?;
         let sh = root.join("scripts").join("release-check.sh");
         ensure(sh.is_file(), &format!("{} 가 없음", sh.display()))?;
         let run = |exe: &Path| -> Result<(i32, String)> {
-            let o = std::process::Command::new("sh").arg(&sh).arg(exe).output()?;
-            Ok((o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
+            let o = std::process::Command::new("sh")
+                .arg(&sh)
+                .arg(exe)
+                .output()?;
+            Ok((
+                o.status.code().unwrap_or(-1),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+            ))
         };
         // 이 시험이 쓰는 업데이터는 debug 빌드(시험 키를 믿음) — 거부해야 한다
         let (c1, o1) = run(Path::new(env!("CARGO_BIN_EXE_pes-bridge-update")))?;
-        ensure(c1 != 0 && o1.contains("trust=test"), &format!("시험 빌드를 받아 줌: {c1} {o1}"))?;
+        ensure(
+            c1 != 0 && o1.contains("trust=test"),
+            &format!("시험 빌드를 받아 줌: {c1} {o1}"),
+        )?;
         let dir = tempfile::tempdir()?;
         let fake = |name: &str, info: &str| -> Result<PathBuf> {
             let p = dir.path().join(name);
-            put_exe(&p, format!("#!/bin/sh\n[ \"$1\" = --build-info ] && echo '{info}'\n").as_bytes())?;
+            put_exe(
+                &p,
+                format!("#!/bin/sh\n[ \"$1\" = --build-info ] && echo '{info}'\n").as_bytes(),
+            )?;
             Ok(p)
         };
-        let good = fake("good", "pes-bridge-update 0.2.0 trust=production production_keys=1 platform=macos-aarch64")?;
+        let good = fake(
+            "good",
+            "pes-bridge-update 0.2.0 trust=production production_keys=1 platform=macos-aarch64",
+        )?;
         let (c2, o2) = run(&good)?;
         ensure(c2 == 0, &format!("운영 빌드를 거부함: {c2} {o2}"))?;
-        let nokey = fake("nokey", "pes-bridge-update 0.2.0 trust=production production_keys=0 platform=macos-aarch64")?;
+        let nokey = fake(
+            "nokey",
+            "pes-bridge-update 0.2.0 trust=production production_keys=0 platform=macos-aarch64",
+        )?;
         let (c3, o3) = run(&nokey)?;
-        ensure(c3 != 0 && o3.contains("production_keys"), &format!("운영 키 0개를 받아 줌: {c3} {o3}"))?;
+        ensure(
+            c3 != 0 && o3.contains("production_keys"),
+            &format!("운영 키 0개를 받아 줌: {c3} {o3}"),
+        )?;
         let silent = fake("silent", "")?;
         let (c4, _) = run(&silent)?;
         ensure(c4 != 0, "--build-info 가 없는 실행 파일을 받아 줌")?;
@@ -861,16 +1270,35 @@ mod t {
     /// (재검수 3) 시험 키를 믿는 빌드가 기능(test-trust) 통합으로 배포 빌드에 섞이지 않게 — 기능을 없애고 debug 빌드에서만 믿는다.
     /// 배포 워크플로는 살아 있는 러너만 쓴다(macos-13 은 GitHub 에서 내려감)
     async fn release_config(_k: &Keys) -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| anyhow!("저장소 뿌리"))?;
-        for m in ["Cargo.toml", "update/Cargo.toml", "update-core/Cargo.toml", "bridge/Cargo.toml"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or_else(|| anyhow!("저장소 뿌리"))?;
+        for m in [
+            "Cargo.toml",
+            "update/Cargo.toml",
+            "update-core/Cargo.toml",
+            "bridge/Cargo.toml",
+        ] {
             let t = std::fs::read_to_string(root.join(m))?;
-            ensure(!t.contains("test-trust"), &format!("{m} 에 시험 기능 test-trust 가 남음"))?;
+            ensure(
+                !t.contains("test-trust"),
+                &format!("{m} 에 시험 기능 test-trust 가 남음"),
+            )?;
         }
         let wf = std::fs::read_to_string(root.join(".github/workflows/release-build.yml"))?;
-        ensure(!wf.contains("macos-13"), "release-build.yml 이 내려간 러너 macos-13 을 씀")?;
-        ensure(wf.contains("macos-15-intel"), "release-build.yml 에 인텔 Mac 러너(macos-15-intel)가 없음")?;
+        ensure(
+            !wf.contains("macos-13"),
+            "release-build.yml 이 내려간 러너 macos-13 을 씀",
+        )?;
+        ensure(
+            wf.contains("macos-15-intel"),
+            "release-build.yml 에 인텔 Mac 러너(macos-15-intel)가 없음",
+        )?;
         let rc = std::fs::read_to_string(root.join("scripts/release-check.sh"))?;
-        ensure(rc.contains("set -euo pipefail"), "release-check.sh 가 set -euo pipefail 이 아님")?;
+        ensure(
+            rc.contains("set -euo pipefail"),
+            "release-check.sh 가 set -euo pipefail 이 아님",
+        )?;
         Ok(())
     }
 
@@ -894,12 +1322,24 @@ mod t {
         chmod(&l.prev(), 0o755)?;
         let (code, err) = r?;
         ensure(code == 1, &format!("실패로 끝나지 않음: {code} {err}"))?;
-        ensure(!err.contains("rollback"), &format!("교체 전 실패인데 되돌리기를 돌림: {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.1.0", &format!("bin 이 바뀜(오래된 prev 로 내려감?): {}", e.bin_version().await?))?;
+        ensure(
+            !err.contains("rollback"),
+            &format!("교체 전 실패인데 되돌리기를 돌림: {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            &format!(
+                "bin 이 바뀜(오래된 prev 로 내려감?): {}",
+                e.bin_version().await?
+            ),
+        )?;
         let h = health(&l).await;
         ensure(h.as_ref().map(|h| h.pid) == pid0, "옛 프로세스가 바뀜")?;
         ensure(h.is_some_and(|h| !h.draining), "drain 이 풀리지 않음")?;
-        ensure(e.bad().get("0.2.0").is_none(), &format!("새 판 탓이 아닌데 bad-versions: {}", e.bad()))?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!("새 판 탓이 아닌데 bad-versions: {}", e.bad()),
+        )?;
         Ok(())
     }
 
@@ -908,14 +1348,26 @@ mod t {
         let e = Env::new(k, "ok").await?;
         let l = e.layout();
         e.publish(k, "0.2.0", "die", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        let (code, err) = e
+            .updater(
+                &["check", "--now"],
+                &[("PES_UPDATE_TEST_CRASH_AT", "swapped")],
+                true,
+            )
+            .await?;
         ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
         // prev 가 교체 전 판이 아닌 것으로 바뀜(예: 오래된 prev)
         put_exe(&l.prev_bridge(), &script("fake-bridge", "0.0.5", "ok")?)?;
         std::fs::write(l.prev_version(), "rust-0.0.5")?;
         let (code2, err2) = e.check().await?;
-        ensure(code2 == 1 && err2.contains("old_also_down"), &format!("{code2} {err2}"))?;
-        ensure(e.bin_version().await? != "rust-0.0.5", "오래된 prev 를 bin 에 넣음")?;
+        ensure(
+            code2 == 1 && err2.contains("old_also_down"),
+            &format!("{code2} {err2}"),
+        )?;
+        ensure(
+            e.bin_version().await? != "rust-0.0.5",
+            "오래된 prev 를 bin 에 넣음",
+        )?;
         ensure(e.state()?["phase"] == "failed", "phase failed 아님")?;
         Ok(())
     }
@@ -932,11 +1384,23 @@ mod t {
         e.publish(k, "0.2.0", "die", Pub::default())?;
         let (code, err) = e.check().await?;
         ensure(code == 0, &format!("{code} {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
-        ensure(e.bad().get("0.2.0").is_none(), &format!("꺼져 있었는데 bad-versions: {}", e.bad()))?;
-        ensure(e.state()?["phase"] == "done", &format!("phase {}", e.state()?["phase"]))?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!("꺼져 있었는데 bad-versions: {}", e.bad()),
+        )?;
+        ensure(
+            e.state()?["phase"] == "done",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
         let ev = e.last_event()?;
-        ensure(ev["kind"] == "installed" && ev["detail"].as_str().is_some_and(|d| d.contains("꺼져")), &format!("사건 {ev}"))?;
+        ensure(
+            ev["kind"] == "installed" && ev["detail"].as_str().is_some_and(|d| d.contains("꺼져")),
+            &format!("사건 {ev}"),
+        )?;
         Ok(())
     }
 
@@ -945,7 +1409,13 @@ mod t {
         let e = Env::new(k, "ok").await?;
         let l = e.layout();
         e.publish(k, "0.2.0", "ok", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        let (code, err) = e
+            .updater(
+                &["check", "--now"],
+                &[("PES_UPDATE_TEST_CRASH_AT", "swapped")],
+                true,
+            )
+            .await?;
         ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
         // bin → prev 는 됐고 staging → bin 은 못 한 상태
         std::fs::remove_file(l.bridge_bin())?;
@@ -953,8 +1423,14 @@ mod t {
         let (code2, err2) = e.check().await?;
         ensure(code2 == 0, &format!("{code2} {err2}"))?;
         ensure(l.bridge_bin().is_file(), &format!("bin 이 없음: {err2}"))?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
-        ensure(running_version(&l).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌지 않음")?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
+        ensure(
+            running_version(&l).await.as_deref() == Some("rust-0.2.0"),
+            "새 판이 돌지 않음",
+        )?;
         ensure(e.state()?["phase"] == "done", "done 아님")?;
         Ok(())
     }
@@ -965,24 +1441,48 @@ mod t {
         let e = Env::new(k, "blocked").await?;
         e.publish(k, "0.2.0", "blocked", Pub::default())?;
         let (code, err) = e.check_pes_up().await?;
-        ensure(code == 2 && err.contains("computer_blocked"), &format!("막힌 채로 준비됨 확인을 건너뜀: {code} {err}"))?;
-        ensure(e.state()?["phase"] == "health_wait", &format!("phase {}", e.state()?["phase"]))?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
-        ensure(e.bad().get("0.2.0").is_none(), &format!("bad-versions: {}", e.bad()))?;
+        ensure(
+            code == 2 && err.contains("computer_blocked"),
+            &format!("막힌 채로 준비됨 확인을 건너뜀: {code} {err}"),
+        )?;
+        ensure(
+            e.state()?["phase"] == "health_wait",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!("bad-versions: {}", e.bad()),
+        )?;
         std::fs::write(e.home.join("fake-pes-up"), b"1")?;
         let (code1, err1) = e.check_pes_up().await?;
-        ensure(code1 == 0 && e.state()?["phase"] == "done", &format!("풀린 뒤 done 아님: {code1} {err1}"))?;
+        ensure(
+            code1 == 0 && e.state()?["phase"] == "done",
+            &format!("풀린 뒤 done 아님: {code1} {err1}"),
+        )?;
         // 막힌 컴퓨터에서 준비됨도 막힘도 알리지 않는 판(starting 그대로)은 판 탓
         let e1 = Env::new(k, "blocked").await?;
         e1.publish(k, "0.2.0", "notready", Pub::default())?;
         let (code3, err3) = e1.check_pes_up().await?;
-        ensure(code3 == 1 && err3.contains("not_ready"), &format!("준비되지 않는 판을 받아 줌: {code3} {err3}"))?;
+        ensure(
+            code3 == 1 && err3.contains("not_ready"),
+            &format!("준비되지 않는 판을 받아 줌: {code3} {err3}"),
+        )?;
         // 그래도 바로 죽는 판은 되돌린다
         let e2 = Env::new(k, "blocked").await?;
         e2.publish(k, "0.2.0", "die", Pub::default())?;
         let (code2, err2) = e2.check().await?;
-        ensure(code2 == 1 && e2.bin_version().await? == "rust-0.1.0", &format!("죽는 판을 받아 줌: {code2} {err2}"))?;
-        ensure(err2.contains("rollback ok"), &format!("옛 판(준비됨 아님)이 돌아왔는데 old_also_down: {err2}"))?;
+        ensure(
+            code2 == 1 && e2.bin_version().await? == "rust-0.1.0",
+            &format!("죽는 판을 받아 줌: {code2} {err2}"),
+        )?;
+        ensure(
+            err2.contains("rollback ok"),
+            &format!("옛 판(준비됨 아님)이 돌아왔는데 old_also_down: {err2}"),
+        )?;
         Ok(())
     }
 
@@ -993,17 +1493,35 @@ mod t {
         e.publish(k, "0.2.0", "offline", Pub::default())?;
         // PES_BASE 는 닿지 않는 주소(기본)
         let (code, err) = e.check().await?;
-        ensure(e.bad().get("0.2.0").is_none(), &format!("PES 가 끊겼을 뿐인데 bad-versions: {} / {err}", e.bad()))?;
-        ensure(!err.contains("rollback"), &format!("PES 가 끊겼을 뿐인데 되돌림: {err}"))?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!("PES 가 끊겼을 뿐인데 bad-versions: {} / {err}", e.bad()),
+        )?;
+        ensure(
+            !err.contains("rollback"),
+            &format!("PES 가 끊겼을 뿐인데 되돌림: {err}"),
+        )?;
         ensure(code == 2, &format!("기다림(2)이 아님: {code} {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
-        ensure(e.state()?["phase"] == "health_wait", &format!("phase {}", e.state()?["phase"]))?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            "bin 이 새 판이 아님",
+        )?;
+        ensure(
+            e.state()?["phase"] == "health_wait",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
         // PES 가 돌아옴 → 다음 실행이 정리 단계에서 건강 확인을 마저 한다
         std::fs::write(e.home.join("fake-pes-up"), b"1")?;
         let (code2, err2) = e.check().await?;
         ensure(code2 == 0, &format!("PES 돌아온 뒤: {code2} {err2}"))?;
-        ensure(e.state()?["phase"] == "done", &format!("phase {}", e.state()?["phase"]))?;
-        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌지 않음")?;
+        ensure(
+            e.state()?["phase"] == "done",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"),
+            "새 판이 돌지 않음",
+        )?;
         ensure(e.bad().get("0.2.0").is_none(), "bad-versions")?;
         Ok(())
     }
@@ -1014,13 +1532,28 @@ mod t {
         e.publish(k, "0.2.0", "offline", Pub::default())?;
         for i in 1..=3 {
             let (code, err) = e.check_pes_up().await?;
-            ensure(code == 2 && err.contains("pes_unreachable"), &format!("{i}번째: 기다림이 아님 {code} {err}"))?;
-            ensure(e.bad().get("0.2.0").is_none(), &format!("{i}번째: bad-versions"))?;
+            ensure(
+                code == 2 && err.contains("pes_unreachable"),
+                &format!("{i}번째: 기다림이 아님 {code} {err}"),
+            )?;
+            ensure(
+                e.bad().get("0.2.0").is_none(),
+                &format!("{i}번째: bad-versions"),
+            )?;
         }
         let (code, err) = e.check_pes_up().await?;
-        ensure(code == 1 && err.contains("not_ready") && err.contains("rollback ok"), &format!("4번째: 되돌리지 않음 {code} {err}"))?;
-        ensure(e.bad()["0.2.0"]["reason"] == "not_ready", "bad-versions not_ready 아님")?;
-        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), "옛 판이 돌지 않음")?;
+        ensure(
+            code == 1 && err.contains("not_ready") && err.contains("rollback ok"),
+            &format!("4번째: 되돌리지 않음 {code} {err}"),
+        )?;
+        ensure(
+            e.bad()["0.2.0"]["reason"] == "not_ready",
+            "bad-versions not_ready 아님",
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"),
+            "옛 판이 돌지 않음",
+        )?;
         Ok(())
     }
 
@@ -1032,13 +1565,30 @@ mod t {
         e.restart_old_at(&other, "noexit").await?;
         let pid0 = e.old;
         e.publish(k, "0.2.0", "ok", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_STOP_SEC", "2")], true).await?;
-        ensure(code == 1 && err.contains("swap fail"), &format!("끝나지 않은 옛 판을 말없이 넘김: {code} {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 옛 판으로 돌아오지 않음")?;
-        ensure(e.bad().get("0.2.0").is_none(), &format!("판 탓이 아닌데 bad-versions: {}", e.bad()))?;
+        let (code, err) = e
+            .updater(&["check", "--now"], &[("PES_UPDATE_STOP_SEC", "2")], true)
+            .await?;
+        ensure(
+            code == 1 && err.contains("swap fail"),
+            &format!("끝나지 않은 옛 판을 말없이 넘김: {code} {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            "bin 이 옛 판으로 돌아오지 않음",
+        )?;
+        ensure(
+            e.bad().get("0.2.0").is_none(),
+            &format!("판 탓이 아닌데 bad-versions: {}", e.bad()),
+        )?;
         let h = health(&e.layout()).await;
-        ensure(h.as_ref().map(|h| h.pid) == pid0 && h.is_some_and(|h| !h.draining), "옛 프로세스가 그대로 일하지 않음(drain 풀림)")?;
-        ensure(e.state()?["phase"] == "failed", &format!("phase {}", e.state()?["phase"]))?;
+        ensure(
+            h.as_ref().map(|h| h.pid) == pid0 && h.is_some_and(|h| !h.draining),
+            "옛 프로세스가 그대로 일하지 않음(drain 풀림)",
+        )?;
+        ensure(
+            e.state()?["phase"] == "failed",
+            &format!("phase {}", e.state()?["phase"]),
+        )?;
         Ok(())
     }
 
@@ -1051,11 +1601,22 @@ mod t {
         let via = alias.join("bin").join("pes-bridge");
         e.restart_old_at(&via, "noexit").await?;
         e.publish(k, "0.2.0", "ok", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_STOP_SEC", "2")], true).await?;
-        ensure(code == 0, &format!("정규화한 경로의 옛 판을 끄지 못함: {code} {err}"))?;
+        let (code, err) = e
+            .updater(&["check", "--now"], &[("PES_UPDATE_STOP_SEC", "2")], true)
+            .await?;
+        ensure(
+            code == 0,
+            &format!("정규화한 경로의 옛 판을 끄지 못함: {code} {err}"),
+        )?;
         let old = e.old.ok_or_else(|| anyhow!("옛 pid 없음"))?;
-        ensure(!pes_update_core::proc::pid_alive(old), &format!("옛 프로세스 {old} 가 아직 돎(우리 것으로 알아보지 못해 끄지 않음): {err}"))?;
-        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌지 않음")?;
+        ensure(
+            !pes_update_core::proc::pid_alive(old),
+            &format!("옛 프로세스 {old} 가 아직 돎(우리 것으로 알아보지 못해 끄지 않음): {err}"),
+        )?;
+        ensure(
+            running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"),
+            "새 판이 돌지 않음",
+        )?;
         Ok(())
     }
 
@@ -1067,12 +1628,17 @@ mod t {
         let mark = l.run().join("check-now");
         std::fs::write(&mark, b"")?;
         // --now 없이(launchd 가 깨운 것처럼) — 표시가 없으면 흩기를 탄다
-        let r = tokio::time::timeout(Duration::from_secs(40), e.updater(&["check"], &[], true)).await;
-        let (code, err) = r.map_err(|_| anyhow!("40초 안에 끝나지 않음 — 표시를 보고도 흩기를 탐"))??;
+        let r =
+            tokio::time::timeout(Duration::from_secs(40), e.updater(&["check"], &[], true)).await;
+        let (code, err) =
+            r.map_err(|_| anyhow!("40초 안에 끝나지 않음 — 표시를 보고도 흩기를 탐"))??;
         ensure(code == 0, &format!("{code} {err}"))?;
         ensure(!mark.exists(), "확인한 뒤에도 표시가 남음")?;
         ensure(e.bin_version().await? == "rust-0.2.0", "바로 확인하지 않음")?;
-        ensure(l.check_now() == mark, "update-core Layout::check_now 가 run/check-now 가 아님")?;
+        ensure(
+            l.check_now() == mark,
+            "update-core Layout::check_now 가 run/check-now 가 아님",
+        )?;
         Ok(())
     }
 
@@ -1083,23 +1649,48 @@ mod t {
         std::fs::remove_file(l.control_json())?;
         e.publish(k, "0.2.0", "ok", Pub::default())?;
         let (code, err) = e.check().await?;
-        ensure(code == 2 && err.contains("no_response"), &format!("켜져 있는 브리지를 꺼진 것으로 봄: {code} {err}"))?;
-        ensure(e.bin_version().await? == "rust-0.1.0", "제어 창구 없이 bin 을 바꿈")?;
-        ensure(e.old.is_some_and(pes_update_core::proc::pid_alive), "옛 브리지가 끝남")?;
+        ensure(
+            code == 2 && err.contains("no_response"),
+            &format!("켜져 있는 브리지를 꺼진 것으로 봄: {code} {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            "제어 창구 없이 bin 을 바꿈",
+        )?;
+        ensure(
+            e.old.is_some_and(pes_update_core::proc::pid_alive),
+            "옛 브리지가 끝남",
+        )?;
         Ok(())
     }
 
     /// (재검수 6) 업데이터 자신 갱신은 업데이터가 서명을 확인할 때 따라간 릴리스 주소를 쓴다 — latest 를 다시 따라가 다른 릴리스와 섞지 않는다
     async fn u30_self_update_uses_resolved_release(k: &Keys) -> Result<()> {
         let mut e = Env::new(k, "ok").await?;
-        e.publish(k, "0.2.0", "ok", Pub { updater: Some(("0.2.0", "ok")), ..Pub::default() })?;
+        e.publish(
+            k,
+            "0.2.0",
+            "ok",
+            Pub {
+                updater: Some(("0.2.0", "ok")),
+                ..Pub::default()
+            },
+        )?;
         e.url = format!("{}latest/manifest.json", e.base);
         let (code, err) = e.check().await?;
         ensure(code == 0, &format!("{code} {err}"))?;
         // 이제 latest 는 없는 릴리스(v3)를 가리킨다
         let trust = Trust::from_keys(&[&e.pk]).map_err(|f| anyhow!("{f}"))?;
-        let o = update_updater(&e.layout(), &trust, &e.url).await.map_err(|f| anyhow!("{f}"))?;
-        ensure(o == UpdaterOutcome::Updated { from: "0.1.0".into(), to: "0.2.0".into() }, &format!("{o:?}"))?;
+        let o = update_updater(&e.layout(), &trust, &e.url)
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
+        ensure(
+            o == UpdaterOutcome::Updated {
+                from: "0.1.0".into(),
+                to: "0.2.0".into(),
+            },
+            &format!("{o:?}"),
+        )?;
         Ok(())
     }
 
@@ -1108,11 +1699,20 @@ mod t {
         let e = Env::new(k, "ok").await?;
         let l = e.layout();
         e.publish(k, "0.2.0", "die", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        let (code, err) = e
+            .updater(
+                &["check", "--now"],
+                &[("PES_UPDATE_TEST_CRASH_AT", "swapped")],
+                true,
+            )
+            .await?;
         ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
         std::fs::remove_file(l.prev_version())?;
         let (code2, err2) = e.check_pes_up().await?;
-        ensure(code2 == 1 && err2.contains("prev/version.txt 를 읽지 못했어요"), &format!("파일 오류를 알리지 않음: {code2} {err2}"))?;
+        ensure(
+            code2 == 1 && err2.contains("prev/version.txt 를 읽지 못했어요"),
+            &format!("파일 오류를 알리지 않음: {code2} {err2}"),
+        )?;
         Ok(())
     }
 
@@ -1121,34 +1721,86 @@ mod t {
         let e = Env::new(k, "ok").await?;
         let l = e.layout();
         e.publish(k, "0.2.0", "ok", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_TEST_CRASH_AT", "swapped")], true).await?;
+        let (code, err) = e
+            .updater(
+                &["check", "--now"],
+                &[("PES_UPDATE_TEST_CRASH_AT", "swapped")],
+                true,
+            )
+            .await?;
         ensure(code == 9, &format!("시험 멈춤이 안 됨 {code} {err}"))?;
         std::fs::remove_file(l.bridge_bin())?;
         // 되살릴 옛 판이 켜자마자 죽는다
         put_exe(&l.prev_bridge(), &script("fake-bridge", "0.1.0", "die")?)?;
         let (_code2, err2) = e.check().await?;
-        ensure(err2.contains("recover fail old_also_down"), &format!("옛 판 준비 실패를 알리지 않음: {err2}"))?;
-        let n = e.state()?["events"].as_array().map_or(0, |a| a.iter().filter(|v| v["kind"] == "old_also_down").count());
+        ensure(
+            err2.contains("recover fail old_also_down"),
+            &format!("옛 판 준비 실패를 알리지 않음: {err2}"),
+        )?;
+        let n = e.state()?["events"].as_array().map_or(0, |a| {
+            a.iter().filter(|v| v["kind"] == "old_also_down").count()
+        });
         ensure(n >= 1, "old_also_down 사건 없음")?;
         Ok(())
     }
 
-    type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
+    type TestFn = for<'a> fn(
+        &'a Keys,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<()>> + 'a>,
+    >;
 
     macro_rules! tests {
         ($($f:ident),* $(,)?) => { vec![$((stringify!($f), (|k| Box::pin($f(k))) as TestFn)),*] };
     }
 
     pub fn run_all(filter: Option<&str>) -> i32 {
-        let Ok(rt) = tokio::runtime::Runtime::new() else { return 3 };
-        let keys = match (minisign::KeyPair::generate_unencrypted_keypair(), minisign::KeyPair::generate_unencrypted_keypair()) {
+        let Ok(rt) = tokio::runtime::Runtime::new() else {
+            return 3;
+        };
+        let keys = match (
+            minisign::KeyPair::generate_unencrypted_keypair(),
+            minisign::KeyPair::generate_unencrypted_keypair(),
+        ) {
             (Ok(main), Ok(other)) => Keys { main, other },
             _ => return 3,
         };
         let all = tests![
-            u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
-            u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, release_config, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u26_old_refuses_to_stop, u27_stop_matches_canonical_path, u28_check_now_marker, u29_running_without_control, u30_self_update_uses_resolved_release, u31_prev_version_unreadable, u32_recover_old_not_ready, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u01_normal,
+            u02_bad_sig,
+            u03_key_and_comment,
+            u04_hash_size_net,
+            u05_not_newer,
+            u06_platform_schema,
+            u07_busy_then_apply,
+            u08_broken_new,
+            u08b_live,
+            u09_newer_after_bad,
+            u10_crash_midway,
+            u11_lock,
+            u13_updater_self,
+            u14_needs_reinstall,
+            u17_rollback_under_keepalive,
+            release_check_script,
+            release_config,
+            u18_preswap_failure,
+            u19_prev_mismatch,
+            u20_bridge_was_off,
+            u21_bin_missing_after_crash,
+            u22_old_was_not_ready,
+            u23_latest_resolved_once,
+            u24_pes_down_at_swap,
+            u25_offline_wait_is_bounded,
+            u26_old_refuses_to_stop,
+            u27_stop_matches_canonical_path,
+            u28_check_now_marker,
+            u29_running_without_control,
+            u30_self_update_uses_resolved_release,
+            u31_prev_version_unreadable,
+            u32_recover_old_not_ready,
+            u15_production_trust,
+            u16_no_secrets,
+            repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {
@@ -1163,11 +1815,17 @@ mod t {
                 }
                 Err(e) => {
                     fail += 1;
-                    println!("test {name} ... FAILED ({:.1}s)\n    {e:#}", t.elapsed().as_secs_f32());
+                    println!(
+                        "test {name} ... FAILED ({:.1}s)\n    {e:#}",
+                        t.elapsed().as_secs_f32()
+                    );
                 }
             }
         }
-        println!("\ntest result: {}. {pass} passed; {fail} failed", if fail == 0 { "ok" } else { "FAILED" });
+        println!(
+            "\ntest result: {}. {pass} passed; {fail} failed",
+            if fail == 0 { "ok" } else { "FAILED" }
+        );
         i32::from(fail > 0)
     }
 }
@@ -1177,12 +1835,20 @@ fn main() {
     #[cfg(unix)]
     {
         match args.get(1).map(String::as_str) {
-            Some("fake-bridge") if args.len() >= 5 => std::process::exit(t::fake_bridge(&args[2], &args[3], &args[5..])),
-            Some("fake-updater") if args.len() >= 5 => std::process::exit(t::fake_updater(&args[2], &args[3], &args[4], &args[5..])),
+            Some("fake-bridge") if args.len() >= 5 => {
+                std::process::exit(t::fake_bridge(&args[2], &args[3], &args[5..]))
+            }
+            Some("fake-updater") if args.len() >= 5 => {
+                std::process::exit(t::fake_updater(&args[2], &args[3], &args[4], &args[5..]))
+            }
             _ => {}
         }
         // cargo test 가 주는 --nocapture 등은 건너뛰고, 첫 일반 인자를 이름 거르개로
-        let filter = args.iter().skip(1).find(|a| !a.starts_with('-')).map(String::as_str);
+        let filter = args
+            .iter()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str);
         std::process::exit(t::run_all(filter));
     }
     #[cfg(not(unix))]

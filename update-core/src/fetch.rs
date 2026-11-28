@@ -20,7 +20,10 @@ const HOSTS: &[&str] = &[
 ];
 
 fn loopback(u: &Url) -> bool {
-    matches!(u.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]"))
+    matches!(
+        u.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]")
+    )
 }
 
 /// 허용: 기본 호스트 + 목록 주소의 호스트(PES_UPDATE_URL), https. 127.0.0.1 은 첫 주소가 루프백일 때만(시험 서버), http 도.
@@ -29,8 +32,7 @@ fn allowed(u: &Url, extra_host: Option<&str>, allow_loopback: bool) -> bool {
         return allow_loopback && matches!(u.scheme(), "http" | "https");
     }
     u.scheme() == "https"
-        && u
-            .host_str()
+        && u.host_str()
             .is_some_and(|h| HOSTS.contains(&h) || Some(h) == extra_host)
 }
 
@@ -119,7 +121,9 @@ impl Fetcher {
             else {
                 break;
             };
-            if loc.host_str() != self.manifest_url.host_str() || loc.port() != self.manifest_url.port() {
+            if loc.host_str() != self.manifest_url.host_str()
+                || loc.port() != self.manifest_url.port()
+            {
                 break;
             }
             if !allowed(&loc, self.extra_host.as_deref(), self.allow_loopback) {
@@ -142,7 +146,10 @@ impl Fetcher {
         if let Some(t) = etag {
             rq = rq.header(reqwest::header::IF_NONE_MATCH, t);
         }
-        let mut r = rq.send().await.map_err(|e| net(format!("{u} 를 받지 못했어요: {e}")))?;
+        let mut r = rq
+            .send()
+            .await
+            .map_err(|e| net(format!("{u} 를 받지 못했어요: {e}")))?;
         if r.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(Got::NotModified);
         }
@@ -155,7 +162,11 @@ impl Fetcher {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let mut out = Vec::new();
-        while let Some(c) = r.chunk().await.map_err(|e| net(format!("받다 끊겼어요: {e}")))? {
+        while let Some(c) = r
+            .chunk()
+            .await
+            .map_err(|e| net(format!("받다 끊겼어요: {e}")))?
+        {
             out.extend_from_slice(&c);
             if out.len() as u64 > max {
                 return Err(net(format!("{u} 가 너무 커요({max} 바이트 넘음)")));
@@ -203,11 +214,19 @@ impl Fetcher {
             return Err(net(format!("{u} → HTTP {}", r.status())));
         }
         if let Some(d) = dest.parent() {
-            std::fs::create_dir_all(d)
-                .map_err(|e| Fail::new(crate::reason::io_reason(&e), format!("폴더를 만들지 못했어요: {e}")))?;
+            std::fs::create_dir_all(d).map_err(|e| {
+                Fail::new(
+                    crate::reason::io_reason(&e),
+                    format!("폴더를 만들지 못했어요: {e}"),
+                )
+            })?;
         }
-        let mut f = std::fs::File::create(dest)
-            .map_err(|e| Fail::new(crate::reason::io_reason(&e), format!("파일을 만들지 못했어요: {e}")))?;
+        let mut f = std::fs::File::create(dest).map_err(|e| {
+            Fail::new(
+                crate::reason::io_reason(&e),
+                format!("파일을 만들지 못했어요: {e}"),
+            )
+        })?;
         let mut h = Sha256::new();
         let mut n = 0u64;
         loop {
@@ -224,11 +243,19 @@ impl Fetcher {
                 ));
             }
             h.update(&c);
-            f.write_all(&c)
-                .map_err(|e| Fail::new(crate::reason::io_reason(&e), format!("파일을 쓰지 못했어요: {e}")))?;
+            f.write_all(&c).map_err(|e| {
+                Fail::new(
+                    crate::reason::io_reason(&e),
+                    format!("파일을 쓰지 못했어요: {e}"),
+                )
+            })?;
         }
-        f.sync_all()
-            .map_err(|e| Fail::new(crate::reason::io_reason(&e), format!("파일을 쓰지 못했어요: {e}")))?;
+        f.sync_all().map_err(|e| {
+            Fail::new(
+                crate::reason::io_reason(&e),
+                format!("파일을 쓰지 못했어요: {e}"),
+            )
+        })?;
         if n != want_size {
             return Err(Fail::new(
                 Reason::SizeMismatch,
@@ -242,8 +269,12 @@ impl Fetcher {
                 "받은 파일의 SHA-256 이 목록과 달라요",
             ));
         }
-        crate::fsops::set_exec(dest)
-            .map_err(|e| Fail::new(crate::reason::io_reason(&e), format!("실행 권한을 주지 못했어요: {e}")))?;
+        crate::fsops::set_exec(dest).map_err(|e| {
+            Fail::new(
+                crate::reason::io_reason(&e),
+                format!("실행 권한을 주지 못했어요: {e}"),
+            )
+        })?;
         Ok(())
     }
 }
@@ -257,12 +288,24 @@ mod tests {
         let gh = Url::parse("https://github.com/x")?;
         assert!(allowed(&gh, None, false));
         assert!(!allowed(&Url::parse("http://github.com/x")?, None, false));
-        assert!(!allowed(&Url::parse("https://evil.example/x")?, None, false));
-        assert!(allowed(&Url::parse("https://mirror.example/x")?, Some("mirror.example"), false));
+        assert!(!allowed(
+            &Url::parse("https://evil.example/x")?,
+            None,
+            false
+        ));
+        assert!(allowed(
+            &Url::parse("https://mirror.example/x")?,
+            Some("mirror.example"),
+            false
+        ));
         assert!(allowed(&Url::parse("http://127.0.0.1:9/x")?, None, true));
         // 13. 첫 주소가 루프백이 아니면 루프백으로 넘겨주는 것을 받지 않는다
         assert!(!allowed(&Url::parse("http://127.0.0.1:9/x")?, None, false));
-        assert!(!allowed(&Url::parse("https://localhost/x")?, Some("github.com"), false));
+        assert!(!allowed(
+            &Url::parse("https://localhost/x")?,
+            Some("github.com"),
+            false
+        ));
         Ok(())
     }
 }

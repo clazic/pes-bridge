@@ -121,7 +121,16 @@ mod tests {
     use super::*;
 
     fn ev(kind: &str) -> Event {
-        Event { at: 1, kind: kind.into(), from: None, to: None, reason: None, detail: String::new(), manifest_sha256: None, ms: 0 }
+        Event {
+            at: 1,
+            kind: kind.into(),
+            from: None,
+            to: None,
+            reason: None,
+            detail: String::new(),
+            manifest_sha256: None,
+            ms: 0,
+        }
     }
 
     /// 14. 브리지가 사건을 가져가며 비울 때 업데이터와 같은 잠금을 쥔다 — 업데이터가 쓰는 중이면 다음에
@@ -133,8 +142,12 @@ mod tests {
         st.push_event(ev("installed"));
         st.push_event(ev("rolled_back"));
         st.save(&l)?;
-        let g = crate::lock::try_lock(&l.lock_file())?.ok_or_else(|| anyhow::anyhow!("잠금 못 잡음"))?;
-        assert!(UpdateState::take_events(&l)?.is_none(), "업데이터가 잠금을 쥐었는데 비움");
+        let g = crate::lock::try_lock(&l.lock_file())?
+            .ok_or_else(|| anyhow::anyhow!("잠금 못 잡음"))?;
+        assert!(
+            UpdateState::take_events(&l)?.is_none(),
+            "업데이터가 잠금을 쥐었는데 비움"
+        );
         assert_eq!(UpdateState::load(&l).events.len(), 2);
         drop(g);
         // 같은 시험 프로세스의 다른 시험이 자식을 띄우는 순간(fork ~ exec)에는 잠금 파일 서술자가 잠깐 남을 수 있다 — None 은 「다음에」라 조금 기다려 다시
@@ -147,7 +160,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let got = got.ok_or_else(|| anyhow::anyhow!("잠금이 풀렸는데 못 가져옴"))?;
-        assert_eq!(got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["installed", "rolled_back"]);
+        assert_eq!(
+            got.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["installed", "rolled_back"]
+        );
         assert!(UpdateState::load(&l).events.is_empty());
         Ok(())
     }

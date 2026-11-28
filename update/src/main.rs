@@ -75,7 +75,9 @@ async fn main() -> ExitCode {
         now = true;
         let d = match std::fs::remove_file(&mark) {
             Ok(()) => "「지금 확인」 표시가 있어 흩기 없이 바로 확인해요".to_string(),
-            Err(e) => format!("「지금 확인」 표시가 있어 바로 확인해요(표시를 지우지 못했어요: {e})"),
+            Err(e) => {
+                format!("「지금 확인」 표시가 있어 바로 확인해요(표시를 지우지 못했어요: {e})")
+            }
         };
         log.write("check", "ok", None, None, None, &d, 0);
     }
@@ -85,6 +87,14 @@ async fn main() -> ExitCode {
         tokio::time::sleep(Duration::from_secs(s)).await;
     }
     let o = flow::run(&cfg, &log).await;
-    log.write("done", o.result, o.reason.map(|r| r.code()), None, None, &o.detail, 0);
+    log.write(
+        "done",
+        o.result,
+        o.reason.map(|r| r.code()),
+        None,
+        None,
+        &o.detail,
+        0,
+    );
     ExitCode::from(o.exit_code())
 }
