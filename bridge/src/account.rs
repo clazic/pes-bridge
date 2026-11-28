@@ -5,7 +5,48 @@ use crate::paths::{Paths, write_private};
 use crate::time::now_ms;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError};
+
+/// 토큰을 갱신할 때 — 만료까지 이만큼 남으면
+const REFRESH_BEFORE_MS: f64 = 86_400_000.0;
+
+/// 한 계정 폴더의 토큰 갱신 상태. 같은 폴더를 연 Account 가 여럿이어도(갈래 셋 · 알림 · 금고 · 상시 실행의 확인) 하나를 함께 쓴다.
+/// PES 는 갱신하면 예전 접속 토큰을 바로 끊는다 — 그래서 한 번에 한 곳만 갱신하고, 나머지는 그 결과(파일)를 읽는다.
+struct TokenState {
+    lock: tokio::sync::Mutex<()>,
+    /// 지금 이 접속 토큰을 들고 도는 AI 실행 수(라운드 · 채팅 · 다듬기 — AI 설정 파일 · 환경 변수에 토큰이 들어 있다)
+    leases: AtomicUsize,
+}
+
+fn state(dir: &Path) -> Arc<TokenState> {
+    static ALL: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<TokenState>>>> = OnceLock::new();
+    let mut all = ALL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let st = all.entry(dir.to_path_buf()).or_insert_with(|| {
+        Arc::new(TokenState {
+            lock: tokio::sync::Mutex::new(()),
+            leases: AtomicUsize::new(0),
+        })
+    });
+    // clone: Arc — 같은 폴더의 계정들이 같은 잠금 · 셈을 함께 쓴다
+    Arc::clone(st)
+}
+
+/// AI 실행이 토큰을 들고 있는 동안 — 이 표가 살아 있으면 만료 전까지 갱신하지 않는다(갱신하면 도는 실행이 401 로 끊긴다)
+pub struct Lease(Option<Arc<TokenState>>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(st) = &self.0 {
+            st.leases.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 pub struct Account {
     pub id: String,
@@ -101,20 +142,44 @@ pub fn save_me(dir: &Path, me: &Value) -> Result<()> {
     )
 }
 
+/// PES 가 토큰 갱신을 거절했다(갱신 토큰이 끊김 — 다른 곳에서 새로 「허용」했거나 연결 취소). 닿지 않은 것과 가른다
+#[derive(Debug)]
+pub struct Rejected(pub String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "토큰 갱신이 거절됐어요({})", self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 /// 이 키가 누구인지(GET /mcp/me) — 받지 않으면(401 · 연결 오류) None
 pub async fn who(http: &reqwest::Client, base: &str, key: &str) -> Option<Value> {
+    ask_me(http, base, key).await.ok()
+}
+
+/// 이 키가 누구인지(GET /mcp/me). 실패면 HTTP 상태(0 = 닿지 않음 · 답을 읽지 못함)
+pub async fn ask_me(
+    http: &reqwest::Client,
+    base: &str,
+    key: &str,
+) -> std::result::Result<Value, u16> {
     let r = http
         .get(format!("{base}/mcp/me"))
         .bearer_auth(key)
         .send()
         .await
-        .ok()?;
-    if !r.status().is_success() {
-        return None;
+        .map_err(|_| 0u16)?;
+    let status = r.status();
+    if !status.is_success() {
+        return Err(status.as_u16());
     }
-    let v: Value = r.json().await.ok()?;
-    v.get("id").filter(|x| !x.is_null())?;
-    Some(v)
+    let v: Value = r.json().await.map_err(|_| 0u16)?;
+    if v.get("id").is_none_or(Value::is_null) {
+        return Err(0);
+    }
+    Ok(v)
 }
 
 /// 쓸 계정 — want(번호, 예: a2)를 주면 그것, 없으면 번호가 가장 작은 계정
@@ -154,11 +219,38 @@ impl Account {
         self.file_key().is_some()
     }
 
-    /// 쓸 키: 직접 넣은 개인 키 → 저장된 토큰(만료 하루 전이면 갱신). 못 받으면 오류(다시 붙여야 한다)
+    /// 쓸 키: 직접 넣은 개인 키 → 저장된 토큰(만료 하루 전이면 갱신). 못 받으면 오류(다시 붙여야 한다).
+    /// 갱신은 계정마다 한 번에 하나 — 기다린 쪽은 먼저 갱신한 쪽의 새 토큰을 받는다
     pub async fn key(&self, http: &reqwest::Client, base: &str) -> Result<String> {
         if let Some(k) = self.file_key() {
             return Ok(k);
         }
+        let st = state(&self.dir);
+        let _g = st.lock.lock().await;
+        self.key_locked(http, base, &st).await
+    }
+
+    /// AI 실행에 넘길 키와 표 — 표가 살아 있는 동안 다른 곳은 만료 전까지 갱신하지 않는다
+    pub async fn key_leased(&self, http: &reqwest::Client, base: &str) -> Result<(String, Lease)> {
+        if let Some(k) = self.file_key() {
+            return Ok((k, Lease(None)));
+        }
+        let st = state(&self.dir);
+        let k = {
+            let _g = st.lock.lock().await;
+            let k = self.key_locked(http, base, &st).await?;
+            st.leases.fetch_add(1, Ordering::SeqCst);
+            k
+        };
+        Ok((k, Lease(Some(st))))
+    }
+
+    async fn key_locked(
+        &self,
+        http: &reqwest::Client,
+        base: &str,
+        st: &TokenState,
+    ) -> Result<String> {
         let file = self.dir.join("token.json");
         let raw = std::fs::read_to_string(&file)
             .with_context(|| format!("연결 토큰을 읽지 못했어요: {}", file.display()))?;
@@ -169,7 +261,11 @@ impl Account {
             .unwrap_or_default();
         let exp = tok.get("exp").and_then(Value::as_f64).unwrap_or(0.0);
         let now = now_ms() as f64;
-        if exp - now > 86_400_000.0 && !access.is_empty() {
+        if exp - now > REFRESH_BEFORE_MS && !access.is_empty() {
+            return Ok(access.to_string());
+        }
+        // 도는 AI 실행이 이 토큰을 쓰고 있으면 만료 전까지 갱신을 미룬다(끝나면 다음 키 찾기 때 갱신한다)
+        if st.leases.load(Ordering::SeqCst) > 0 && exp > now && !access.is_empty() {
             return Ok(access.to_string());
         }
         match self.refresh(http, base, &tok).await {
@@ -188,11 +284,26 @@ impl Account {
         }
     }
 
-    /// 토큰을 지금 갱신한다(알림에 붙지 못하고 PES 가 401 일 때). 개인 키 계정이면 오류
-    pub async fn refresh_now(&self, http: &reqwest::Client, base: &str) -> Result<String> {
+    /// 토큰을 지금 갱신한다(알림에 붙지 못하고 PES 가 401 일 때). stale: 401 을 받은 토큰 —
+    /// 그사이 다른 곳이 이미 갱신했으면(파일의 토큰이 다르면) 다시 갱신하지 않고 새 토큰을 돌려준다. 개인 키 계정이면 오류
+    pub async fn refresh_now(
+        &self,
+        http: &reqwest::Client,
+        base: &str,
+        stale: &str,
+    ) -> Result<String> {
+        let st = state(&self.dir);
+        let _g = st.lock.lock().await;
         let raw =
             std::fs::read_to_string(self.dir.join("token.json")).context("연결 토큰이 없어요")?;
         let tok: Value = serde_json::from_str(&raw).context("연결 토큰 파일이 JSON 이 아니에요")?;
+        let access = tok
+            .get("access")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !access.is_empty() && access != stale {
+            return Ok(access.to_string());
+        }
         self.refresh(http, base, &tok).await
     }
 
@@ -200,11 +311,11 @@ impl Account {
         let refresh = tok
             .get("refresh")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("갱신 토큰이 없어요"))?;
+            .ok_or_else(|| anyhow::Error::new(Rejected("갱신 토큰이 없어요".to_string())))?;
         let client = tok
             .get("client_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("client_id 가 없어요"))?;
+            .ok_or_else(|| anyhow::Error::new(Rejected("client_id 가 없어요".to_string())))?;
         let r = http
             .post(format!("{base}/oauth/token"))
             .form(&[
@@ -215,11 +326,19 @@ impl Account {
             .send()
             .await
             .context("토큰 갱신 요청이 가지 않았어요")?;
-        let t: Value = r.json().await.context("토큰 갱신 답이 JSON 이 아니에요")?;
-        let access = t
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("토큰 갱신이 거절됐어요"))?;
+        let status = r.status();
+        let t: Value = r.json().await.unwrap_or(Value::Null);
+        let Some(access) = t.get("access_token").and_then(Value::as_str) else {
+            let why = t
+                .get("error")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("HTTP {status}"), str::to_string);
+            // 400 · 401(invalid_grant 등)은 PES 가 거절한 것 — 그 밖(5xx · 읽지 못함)은 닿지 않은 것과 같이 본다
+            if status.as_u16() == 400 || status.as_u16() == 401 {
+                return Err(anyhow::Error::new(Rejected(why)));
+            }
+            bail!("토큰 갱신 답을 받지 못했어요({why})");
+        };
         let next_refresh = t
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -240,8 +359,118 @@ impl Account {
 mod tests {
     use super::*;
 
+    /// 가짜 PES 토큰 길 — 갱신할 때마다 새 접속 토큰(acc-1, acc-2 …). 부른 횟수를 센다.
+    /// PES 처럼 갱신하면 예전 토큰은 바로 죽는다 — 그래서 한 계정은 한 번만 갱신해야 한다
+    async fn token_server() -> anyhow::Result<(String, Arc<AtomicUsize>)> {
+        let n = Arc::new(AtomicUsize::new(0));
+        // clone: Arc — 서버 작업과 시험이 같은 셈을 본다
+        let n2 = Arc::clone(&n);
+        let app = axum::Router::new().route(
+            "/oauth/token",
+            axum::routing::post(move || {
+                let n = Arc::clone(&n2);
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let k = n.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(json!({ "access_token": format!("acc-{k}"), "refresh_token": format!("ref-{k}"), "expires_in": 604800 }))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", l.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        Ok((base, n))
+    }
+
+    fn put_token(dir: &Path, access: &str, exp: i64) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(
+            dir.join("token.json"),
+            json!({ "client_id": "cid", "access": access, "refresh": "ref-0", "exp": exp })
+                .to_string(),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_runs_once_for_everyone() -> anyhow::Result<()> {
+        let (base, n) = token_server().await?;
+        let d = tempfile::tempdir()?;
+        let p = paths(d.path());
+        // 만료 한 시간 전 — 갱신할 때. 갈래 셋 · 알림 · 금고가 한꺼번에 키를 찾는다(각자 계정을 연다)
+        put_token(&p.accounts.join("a1"), "acc-0", now_ms() + 3_600_000)?;
+        let http = reqwest::Client::new();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let acc = open(&p, "a1");
+            // clone: 작업마다 자기 몫(같은 연결 풀 · 주소)
+            let (h, b) = (http.clone(), base.clone());
+            set.spawn(async move { acc.key(&h, &b).await.map_err(|e| e.to_string()) });
+        }
+        let mut got = Vec::new();
+        while let Some(r) = set.join_next().await {
+            got.push(r?.map_err(anyhow::Error::msg)?);
+        }
+        assert_eq!(n.load(Ordering::SeqCst), 1, "한 번만 갱신해요");
+        assert!(
+            got.iter().all(|k| k == "acc-1"),
+            "모두 새 토큰을 받아요: {got:?}"
+        );
+        Ok(())
+    }
+
     fn paths(root: &Path) -> Paths {
         Paths::at(root.join("home"), root.join("conf"))
+    }
+
+    #[tokio::test]
+    async fn refresh_waits_while_a_run_uses_the_token() -> anyhow::Result<()> {
+        let (base, n) = token_server().await?;
+        let d = tempfile::tempdir()?;
+        let p = paths(d.path());
+        let dir = p.accounts.join("a1");
+        let http = reqwest::Client::new();
+        put_token(&dir, "acc-0", now_ms() + 3 * 86_400_000)?;
+        // 라운드가 토큰을 받아 AI 에 넘긴다(아직 넉넉해 갱신하지 않는다)
+        let (k, lease) = open(&p, "a1").key_leased(&http, &base).await?;
+        assert_eq!((k.as_str(), n.load(Ordering::SeqCst)), ("acc-0", 0));
+        // 도는 동안 갱신할 때가 된다 — 다른 갈래는 갱신하지 않고 같은 토큰을 쓴다
+        put_token(&dir, "acc-0", now_ms() + 3_600_000)?;
+        assert_eq!(open(&p, "a1").key(&http, &base).await?, "acc-0");
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            0,
+            "도는 실행의 토큰을 끊지 않아요"
+        );
+        drop(lease);
+        assert_eq!(open(&p, "a1").key(&http, &base).await?, "acc-1");
+        assert_eq!(n.load(Ordering::SeqCst), 1, "실행이 끝나면 갱신해요");
+        // 이미 만료된 토큰은 도는 실행이 있어도 갱신한다(어차피 죽은 토큰)
+        let (_, lease) = open(&p, "a1").key_leased(&http, &base).await?;
+        put_token(&dir, "acc-1", now_ms() - 1000)?;
+        assert_eq!(open(&p, "a1").key(&http, &base).await?, "acc-2");
+        drop(lease);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_after_401_happens_once() -> anyhow::Result<()> {
+        let (base, n) = token_server().await?;
+        let d = tempfile::tempdir()?;
+        let p = paths(d.path());
+        put_token(&p.accounts.join("a1"), "acc-0", now_ms() + 3 * 86_400_000)?;
+        let http = reqwest::Client::new();
+        // 두 곳이 같은 죽은 토큰(acc-0)으로 401 을 받고 함께 갱신하려 한다
+        let (a, b) = (open(&p, "a1"), open(&p, "a1"));
+        let (x, y) = tokio::join!(
+            a.refresh_now(&http, &base, "acc-0"),
+            b.refresh_now(&http, &base, "acc-0")
+        );
+        assert_eq!((x?, y?), ("acc-1".to_string(), "acc-1".to_string()));
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]

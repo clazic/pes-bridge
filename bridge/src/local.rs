@@ -116,9 +116,20 @@ pub struct Run {
     relay: Option<RelayRun>,
 }
 
+/// pes_local 서버 작업 — 이 값이 사라지면 서버를 멈춘다(계정을 떼면 그 계정의 서버도 닫힌다)
+pub struct Stop(tokio::task::AbortHandle);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 이 실행의 로컬 중계(PES 에 등록한 키를 조사 CLI 요청에 끼워 넣는다) — 조사 CLI 에 줄 환경 변수(키 없음)
 pub struct RelayRun {
     pub env: Vec<(String, String)>,
+    /// PES 에 등록한 실제 키 → 자리표시 — CLI 출력 · 명령 줄에서도 지운다
+    pub secrets: Vec<(String, String)>,
 }
 
 pub struct Opened {
@@ -479,11 +490,12 @@ async fn ego_profile(docs: &Path) -> Option<String> {
 }
 
 impl Local {
+    /// pes_local 서버를 연다 — 돌려준 Stop 이 사라지면(계정을 떼어 일꾼이 사라지면) 서버도 멈춘다
     pub async fn start(
         pes: Arc<Pes>,
         docs_root: PathBuf,
         home: PathBuf,
-    ) -> anyhow::Result<Arc<Self>> {
+    ) -> anyhow::Result<(Arc<Self>, Stop)> {
         let off = std::env::var("PES_BRIDGE_ALLOW_LOOPBACK_FETCH").is_ok_and(|v| v == "1");
         if off {
             line(
@@ -494,6 +506,7 @@ impl Local {
         let web = guard.client("Mozilla/5.0 (compatible; pes-bridge)")?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        line(&format!("[{}] pes_local 127.0.0.1:{port}", pes.account.id));
         std::fs::create_dir_all(&docs_root)?;
         let ego = ego_profile(&docs_root).await;
         match (&ego, which("ego-browser")) {
@@ -517,12 +530,13 @@ impl Local {
         let app = Router::new()
             .route("/mcp", any(handle))
             .with_state(Arc::clone(&local));
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 line(&format!("pes_local 서버가 멈췄어요: {e}"));
             }
         });
-        Ok(local)
+        let stop = Stop(task.abort_handle());
+        Ok((local, stop))
     }
 
     /// 실행 하나를 연다 — 토큰 · 주소(토큰 없음) · 받은 원문 폴더
@@ -759,9 +773,15 @@ impl Local {
         let at = now_iso();
         let mut c = run_capped(&path, &args, &ctx.run.docs, &envs, remove, CLI_SECS).await;
         let fail = c.failure(bin);
-        // 출력에 이 컴퓨터의 키가 섞여 오면 지운다(근거 기록 · AI 답 모두)
-        let out = cli::scrub(&String::from_utf8_lossy(&c.stdout), &hide);
-        let err = cli::scrub(&String::from_utf8_lossy(&c.stderr), &hide);
+        // 출력에 이 컴퓨터의 키 · PES 에 등록한 키(중계)가 섞여 오면 지운다(근거 기록 · AI 답 모두)
+        let pes_keys: &[(String, String)] =
+            ctx.run.relay.as_ref().map_or(&[], |r| r.secrets.as_slice());
+        let scrub_all = |b: &[u8]| {
+            let t = cli::scrub(&String::from_utf8_lossy(b), &hide);
+            String::from_utf8_lossy(&crate::relay::scrub_bytes(t.as_bytes(), pes_keys)).into_owned()
+        };
+        let out = scrub_all(&c.stdout);
+        let err = scrub_all(&c.stderr);
         let status = if fail.is_some() {
             "fail"
         } else if out.trim().is_empty() {
@@ -786,7 +806,7 @@ impl Local {
         } else {
             "lookup"
         };
-        let cmdline = cli::scrub(&format!("cli:{bin} {}", args.join(" ")), &hide);
+        let cmdline = scrub_all(format!("cli:{bin} {}", args.join(" ")).as_bytes());
         let mime = if out.trim_start().starts_with(['{', '[']) {
             "application/json"
         } else {

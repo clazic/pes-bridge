@@ -109,9 +109,13 @@ pub async fn run(pes: &Pes, machine: &str, tx: Sender<Work>) {
                 dead = false;
                 w
             }
-            Err(e) if pes.me_status().await == 401 => {
+            Err(e) if let (401, stale) = pes.me_status().await => {
                 if !pes.account.uses_file_key()
-                    && pes.account.refresh_now(pes.http(), &pes.base).await.is_ok()
+                    && pes
+                        .account
+                        .refresh_now(pes.http(), &pes.base, &stale)
+                        .await
+                        .is_ok()
                 {
                     retry = 0;
                     Duration::from_secs(1)

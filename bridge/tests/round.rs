@@ -35,6 +35,8 @@ const FAKE_KOSIS_KEY: &str = "fakekosiskey0123456789";
 const KEY2: &str = "pes_testkeytwo0123456789abcdef";
 const KEY3: &str = "pes_testkeythree0123456789abcd";
 const KEY_DEAD: &str = "pes_testkeydead0123456789abcde";
+/// PES 가 잠깐 답하지 못하는 키(/mcp/me 503) — 끊긴 것인지 모른다
+const KEY_FLAKY: &str = "pes_testkeyflaky0123456789abcd";
 const OAUTH_7: &str = "oauth-access-seven-0123456789";
 const OAUTH_9: &str = "oauth-access-nine-0123456789";
 /// PES 에 등록된 KOSIS 키(키 중계 시험) — 조사 CLI 에는 가지 않고 가짜 기관 서버에만 닿아야 한다
@@ -76,6 +78,8 @@ struct Fake {
     /// 알림에 붙은 계정(x-pes-account) · 끊긴 계정
     live_open: Vec<String>,
     live_closed: Vec<String>,
+    /// /mcp/me 가 503 으로 답할 토큰(PES 가 잠깐 답하지 못함)
+    me_503: Vec<String>,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -300,6 +304,12 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
             b"%PDF-1.4 test".to_vec(),
         )
             .into_response();
+    }
+    if path == "/mcp/me" && lock(&st).me_503.contains(&token(&h)) {
+        return jr(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "잠깐 쉬어요" }),
+        );
     }
     if !authed(&h) {
         return jr(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
@@ -553,6 +563,18 @@ fn spawn_bridge_with(
     args: &[&str],
     extra: &[(&str, &str)],
 ) -> R<tokio::process::Child> {
+    Ok(bridge_cmd(e, engine, old, no_pes_profile, args, extra)?.spawn()?)
+}
+
+/// 브리지를 띄울 명령(아직 띄우지 않음) — 출력을 파일로 받는 시험이 쓴다
+fn bridge_cmd(
+    e: &Env,
+    engine: &str,
+    old: bool,
+    no_pes_profile: bool,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> R<tokio::process::Command> {
     let fake = fake_dir();
     let ai = fake.join("fake-ai.mjs");
     let bin = fake.join("bin");
@@ -576,8 +598,7 @@ fn spawn_bridge_with(
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let child = cmd
-        .env("HOME", e.home.path())
+    cmd.env("HOME", e.home.path())
         .env_remove("PES_BRIDGE_CONF")
         .env_remove("XDG_CONFIG_HOME")
         .env("PES_BASE", &e.base)
@@ -591,9 +612,26 @@ fn spawn_bridge_with(
         .env("KOSIS_API_KEY", "local-secret-should-not-reach-ai")
         .env("FAKE_KOSIS_KEY", FAKE_KOSIS_KEY)
         .env("FAKE_EGO_NO_PES", if no_pes_profile { "1" } else { "0" })
-        .kill_on_drop(true)
-        .spawn()?;
-    Ok(child)
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+/// 브리지를 띄우고 출력(로그)을 파일로 받는다
+fn spawn_bridge_logged(e: &Env, out: &Path) -> R<tokio::process::Child> {
+    let f = std::fs::File::create(out)?;
+    let mut cmd = bridge_cmd(e, "claude-code", false, false, &[], &[])?;
+    cmd.stdout(std::process::Stdio::from(f.try_clone()?))
+        .stderr(std::process::Stdio::from(f));
+    Ok(cmd.spawn()?)
+}
+
+/// 로그에서 그 계정의 pes_local 포트(「[a2] pes_local 127.0.0.1:<포트>」)
+fn local_port(out: &Path, acc: &str) -> Option<u16> {
+    let log = std::fs::read_to_string(out).ok()?;
+    let pre = format!("[{acc}] pes_local 127.0.0.1:");
+    log.lines()
+        .find_map(|l| l.split_once(pre.as_str()).map(|(_, p)| p.to_string()))
+        .and_then(|p| p.split_whitespace().next()?.parse().ok())
 }
 
 async fn wait_for(st: &St, secs: u64, done: impl Fn(&Fake) -> bool) -> bool {
@@ -1088,6 +1126,11 @@ fn free_port() -> R<u16> {
 
 /// pes-bridge --add --no-open 을 돌리고, 사람이 브라우저에서 「허용」한 것처럼 callback 에 code 를 보낸다
 async fn add_account(e: &Env, code: &str, port: u16) -> R<(bool, String)> {
+    add_account_with(e, code, port, false).await
+}
+
+/// wrong_first: 허용 전에 state 가 틀린 요청(다른 탭 · 낡은 주소 · 남이 두드림)이 먼저 온다
+async fn add_account_with(e: &Env, code: &str, port: u16, wrong_first: bool) -> R<(bool, String)> {
     use tokio::io::AsyncBufReadExt;
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"))
         .args(["--add", "--no-open"])
@@ -1128,6 +1171,13 @@ async fn add_account(e: &Env, code: &str, port: u16) -> R<(bool, String)> {
     assert_eq!(get("client_id"), "cid-test");
     let redirect = get("redirect_uri");
     assert_eq!(redirect, format!("http://127.0.0.1:{port}/callback"));
+    if wrong_first {
+        let bad = reqwest::get(format!("{redirect}?code=evil&state=wrong")).await?;
+        assert!(
+            !bad.status().is_success(),
+            "state 가 틀린 요청은 받지 않아요"
+        );
+    }
     let cb = format!("{redirect}?code={code}&state={}", get("state"));
     let r = reqwest::get(&cb).await?;
     assert!(r.text().await?.contains("연결했어요"));
@@ -1214,6 +1264,21 @@ async fn accounts_add_list_remove() -> R<()> {
     Ok(())
 }
 
+/// 로그인 연결: state 가 틀린 요청 하나로 실패하지 않고, 맞는 「허용」을 계속 기다린다
+#[tokio::test(flavor = "multi_thread")]
+async fn add_waits_past_wrong_state() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    std::fs::remove_dir_all(accounts(&e))?;
+    let (ok, out) = add_account_with(&e, "c7", free_port()?, true).await?;
+    assert!(ok, "{out}");
+    assert!(out.contains("t22@example.com"), "{out}");
+    let tok: Value = serde_json::from_str(&std::fs::read_to_string(
+        accounts(&e).join("a1/token.json"),
+    )?)?;
+    assert_eq!(tok.get("access"), Some(&json!(OAUTH_7)));
+    Ok(())
+}
+
 /// 상시 실행: 계정 여럿을 함께 붙이고, 끊긴 같은 사람 폴더는 지우고, 떼면 끊고, 더하면 30초 안에 붙는다
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_runs_every_account() -> R<()> {
@@ -1228,12 +1293,20 @@ async fn daemon_runs_every_account() -> R<()> {
         acc.join("a3/me.json"),
         r#"{"id":7,"email":"t22@example.com"}"#,
     )?;
-    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let out = e.home.path().join("bridge-out.log");
+    let mut child = spawn_bridge_logged(&e, &out)?;
     let both = wait_for(&e.st, 30, |f| {
         f.live_open.contains(&"a1".to_string()) && f.live_open.contains(&"a2".to_string())
     })
     .await;
     assert!(both, "두 계정이 알림에 붙어요: {:?}", lock(&e.st).live_open);
+    let p2 = local_port(&out, "a2").ok_or("a2 의 pes_local 포트가 로그에 없어요")?;
+    let p1 = local_port(&out, "a1").ok_or("a1 의 pes_local 포트가 로그에 없어요")?;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", p2))
+            .await
+            .is_ok()
+    );
     assert!(
         !acc.join("a3").exists(),
         "같은 사람의 끊긴 연결 폴더는 지워요"
@@ -1247,18 +1320,82 @@ async fn daemon_runs_every_account() -> R<()> {
         f.live_open.contains(&"a4".to_string()) && f.live_closed.contains(&"a2".to_string())
     })
     .await;
+    // 브리지를 끄기 전에 본다 — 끄면 a1 알림도 끊겨 끊김 목록에 들어간다(예전 시험이 가끔 실패한 까닭)
+    let (open, closed, bad_sig) = {
+        let f = lock(&e.st);
+        (f.live_open.to_vec(), f.live_closed.to_vec(), f.bad_sig)
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let local2 = tokio::net::TcpStream::connect(("127.0.0.1", p2))
+        .await
+        .is_ok();
+    let local1 = tokio::net::TcpStream::connect(("127.0.0.1", p1))
+        .await
+        .is_ok();
     let _ = child.kill().await;
-    let f = lock(&e.st);
     assert!(
         ok,
-        "뗀 계정은 끊고 더한 계정은 붙어요: 붙음 {:?} 끊김 {:?}",
-        f.live_open, f.live_closed
+        "뗀 계정은 끊고 더한 계정은 붙어요: 붙음 {open:?} 끊김 {closed:?}"
     );
     assert!(
-        !f.live_closed.contains(&"a1".to_string()),
+        !closed.contains(&"a1".to_string()),
         "다른 계정은 그대로예요"
     );
-    assert_eq!(f.bad_sig, 0, "계정마다 자기 기기 키로 서명해요");
+    assert!(!local2, "뗀 계정의 pes_local 서버도 멈춰요(포트 {p2})");
+    assert!(local1, "다른 계정의 pes_local 은 그대로예요");
+    assert_eq!(bad_sig, 0, "계정마다 자기 기기 키로 서명해요");
+    Ok(())
+}
+
+/// 상시 실행: PES 가 잠깐 답하지 못하면(503) 같은 사람의 폴더를 지우지 않고, 멈춘 계정 작업은 다시 띄운다
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_keeps_unsure_accounts_and_restarts_finished_ones() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.me_503 = vec![KEY_FLAKY.to_string()];
+    })
+    .await?;
+    let acc = accounts(&e);
+    // a2: 기기 키 자리(device.json)가 폴더라 계정 작업이 켜자마자 멈춘다
+    std::fs::create_dir_all(acc.join("a2/device.json"))?;
+    std::fs::write(acc.join("a2/key"), KEY2)?;
+    // a3: 예전에 사람 7(a1 과 같은 사람) — PES 가 지금 503 이라 끊긴 것인지 모른다 → 지우지 않는다
+    std::fs::create_dir_all(acc.join("a3"))?;
+    std::fs::write(acc.join("a3/key"), KEY_FLAKY)?;
+    std::fs::write(
+        acc.join("a3/me.json"),
+        r#"{"id":7,"email":"t22@example.com"}"#,
+    )?;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let a1 = wait_for(&e.st, 30, |f| f.live_open.contains(&"a1".to_string())).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let a3_kept = acc.join("a3").exists();
+    // 같은 사람(7)의 새 연결(a5)이 생겼는데 a1 확인이 503 — 살아 있는지 모르니 a1 을 지우지 않는다
+    lock(&e.st).me_503.push(KEY.to_string());
+    std::fs::create_dir_all(acc.join("a5"))?;
+    std::fs::write(
+        acc.join("a5/token.json"),
+        json!({ "client_id": "cid-test", "access": OAUTH_7, "refresh": "r", "exp": 4_102_444_800_000i64 }).to_string(),
+    )?;
+    // a2 를 고치면 다음 확인(30초) 때 다시 붙는다
+    std::fs::remove_dir_all(acc.join("a2/device.json"))?;
+    let a2 = wait_for(&e.st, 45, |f| f.live_open.contains(&"a2".to_string())).await;
+    let (open, closed) = {
+        let f = lock(&e.st);
+        (f.live_open.to_vec(), f.live_closed.to_vec())
+    };
+    let a1_kept = acc.join("a1").exists();
+    let _ = child.kill().await;
+    assert!(a1, "a1 이 붙어요: {open:?}");
+    assert!(
+        a3_kept,
+        "PES 가 503 이면 같은 사람의 폴더(a3)를 지우지 않아요"
+    );
+    assert!(a2, "멈춘 계정 작업(a2)은 다시 띄워요: {open:?}");
+    assert!(
+        a1_kept && !closed.contains(&"a1".to_string()),
+        "살아 있는지 모르는 a1 을 지우거나 끊지 않아요: 끊김 {closed:?}"
+    );
     Ok(())
 }
 
@@ -1368,7 +1505,8 @@ async fn chat_polish_opencode() -> R<()> {
 }
 
 /// 가짜 기관 서버 — 받은 apiKey 를 적고, 일부러 응답에 키를 섞는다(중계가 지워야 한다)
-async fn fake_agency() -> R<(String, Arc<Mutex<Vec<String>>>)> {
+/// binary: 글이 아닌 응답(application/octet-stream)으로 답한다 — 중계는 이런 응답을 그대로 흘려보낸다
+async fn fake_agency(binary: bool) -> R<(String, Arc<Mutex<Vec<String>>>)> {
     let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let s2 = Arc::clone(&seen);
     let app = Router::new().fallback(any(move |uri: axum::http::Uri, h: HeaderMap| {
@@ -1386,10 +1524,13 @@ async fn fake_agency() -> R<(String, Arc<Mutex<Vec<String>>>)> {
                     uri.path(),
                     h.contains_key("x-pes-relay-token")
                 ));
-            jr(
-                StatusCode::OK,
-                json!({ "echo": key, "rows": [{ "value": 51751065 }] }),
-            )
+            let body = json!({ "echo": key, "rows": [{ "value": 51751065 }] }).to_string();
+            let ct = if binary {
+                "application/octet-stream"
+            } else {
+                "application/json"
+            };
+            (StatusCode::OK, [("content-type", ct)], body).into_response()
         }
     }));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1403,8 +1544,18 @@ async fn fake_agency() -> R<(String, Arc<Mutex<Vec<String>>>)> {
 /// 키 중계: PES 에 등록한 키를 금고로 받아(암호문), 조사 CLI 요청의 자리표시에 끼워 기관에 보낸다 — CLI · AI · 근거 기록에는 키가 없다
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_puts_pes_keys_into_cli_requests() -> R<()> {
+    relay_round(false).await
+}
+
+/// 키 중계: 기관이 글이 아닌 응답에 키를 섞어 보내도(중계가 지우지 못함) CLI 출력에서 지운다 — 근거 기록 · AI 에는 키가 없다
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_scrubs_pes_keys_from_binary_answers() -> R<()> {
+    relay_round(true).await
+}
+
+async fn relay_round(binary: bool) -> R<()> {
     let e = fake_pes_with("claude-code", |f| f.tool_keys = true).await?;
-    let (agency, seen) = fake_agency().await?;
+    let (agency, seen) = fake_agency(binary).await?;
     let mut child = spawn_bridge_with(
         &e,
         "claude-code",

@@ -106,21 +106,77 @@ pub fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 남이 읽지 못하게 쓴다(유닉스 0600)
+/// 남이 읽지 못하게 쓴다(유닉스 0600). 같은 폴더의 임시 파일(처음부터 0600)에 다 쓴 뒤 이름을 바꾼다 —
+/// 쓰는 도중에 다른 작업(다른 갈래 · 업데이터)이 반쪽 토큰 파일을 읽지 않고, 잠깐이라도 남이 읽을 수 있는 권한이 되지 않는다
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    std::fs::write(path, bytes)?;
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{name}.{}.tmp",
+        hex::encode(rand::random::<[u8; 6]>())
+    ));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
     }
-    Ok(())
+    let res = (|| -> Result<()> {
+        let mut f = o.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// 프롬프트 · 설정에 넣는 경로 글(/ 로)
 pub fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_replaces_the_file_whole() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir()?;
+        let f = d.path().join("token.json");
+        std::fs::write(&f, "old")?;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))?;
+        // 같은 파일을 가리키는 다른 이름 — 제자리에 쓰면 이쪽도 바뀐다(통째로 바꾸면 그대로다)
+        let other = d.path().join("other");
+        std::fs::hard_link(&f, &other)?;
+        write_private(&f, b"new")?;
+        assert_eq!(std::fs::read_to_string(&f)?, "new");
+        assert_eq!(
+            std::fs::read_to_string(&other)?,
+            "old",
+            "임시 파일에 쓰고 이름을 바꾼다(쓰는 도중의 반쪽 파일을 남이 읽지 않게)"
+        );
+        assert_eq!(std::fs::metadata(&f)?.permissions().mode() & 0o777, 0o600);
+        let left: Vec<_> = std::fs::read_dir(d.path())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "임시 파일이 남지 않아요: {left:?}");
+        Ok(())
+    }
 }

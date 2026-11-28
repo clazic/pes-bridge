@@ -79,12 +79,17 @@ impl Pes {
         Ok((status, r.json().await.unwrap_or(Value::Null)))
     }
 
-    /// GET /mcp/me 의 HTTP 상태만(0 = 닿지 않음) — 알림에 붙지 못했을 때 키가 죽었는지 본다
-    pub async fn me_status(&self) -> u16 {
+    /// AI 실행에 넘길 키와 표(표가 살아 있는 동안 토큰을 갱신하지 않는다 — account::Lease)
+    pub async fn key_leased(&self) -> Result<(String, crate::account::Lease)> {
+        self.account.key_leased(&self.http, &self.base).await
+    }
+
+    /// GET /mcp/me 의 HTTP 상태(0 = 닿지 않음)와 물은 키 — 알림에 붙지 못했을 때 키가 죽었는지 본다
+    pub async fn me_status(&self) -> (u16, String) {
         let Ok(key) = self.key().await else {
-            return 401;
+            return (401, String::new());
         };
-        match self
+        let st = match self
             .http
             .get(format!("{}/mcp/me", self.base))
             .bearer_auth(&key)
@@ -93,7 +98,8 @@ impl Pes {
         {
             Ok(r) => r.status().as_u16(),
             Err(_) => 0,
-        }
+        };
+        (st, key)
     }
 
     async fn rpc(&self, key: &str, method: &str, params: Value) -> Result<Value> {

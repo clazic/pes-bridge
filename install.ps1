@@ -183,10 +183,12 @@ Step 7 "옛 Node 브리지 지우기 · 자동 실행 (작업 스케줄러 「PE
 # 예전 이름(pes-worker · 「PES Worker」)으로 설치돼 있으면 정리한다 — 연결 토큰은 새 폴더로 옮겨 다시 「허용」하지 않아도 되게
 Unregister-ScheduledTask -TaskName "PES Worker" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "PES Worker.lnk") -ErrorAction SilentlyContinue
+# 예전 설치가 작업 스케줄러 대신 시작프로그램에 넣은 바로 가기 — 작업으로 등록하면 둘이 함께 떠서 지운다(등록이 실패하면 아래에서 다시 만든다)
+Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "PES Bridge.lnk") -ErrorAction SilentlyContinue
 $OldCfg = Join-Path $env:USERPROFILE ".config\pes-worker"; $NewCfg = Join-Path $env:USERPROFILE ".config\pes-bridge"
 if ((Test-Path $OldCfg) -and -not (Test-Path (Join-Path $NewCfg "token.json")) -and -not (Test-Path (Join-Path $NewCfg "key")) -and -not (Get-ChildItem (Join-Path $NewCfg "accounts") -ErrorAction SilentlyContinue)) { New-Item -ItemType Directory -Force -Path $NewCfg | Out-Null; Copy-Item -Path (Join-Path $OldCfg "*") -Destination $NewCfg -Force -ErrorAction SilentlyContinue; Ok "연결 토큰을 새 폴더로 옮겼어요" }
 # 옛 Node 판 파일(설치 폴더 바로 아래의 저장소 복사본 · .pes\worker). 연결 설정은 건드리지 않는다
-foreach ($f in @("worker", "pes-scripts", ".github", "README.md", "RELAY.md", "LICENSE", "install.sh", "install.ps1", "uninstall.sh", "uninstall.ps1", ".rev", ".gitignore", "AGENTS.md", "Cargo.toml", "Cargo.lock")) {
+foreach ($f in @("worker", "bridge", "pes-scripts", ".github", "README.md", "RELAY.md", "LICENSE", "install.sh", "install.ps1", "uninstall.sh", "uninstall.ps1", ".rev", ".gitignore", "AGENTS.md", "Cargo.toml", "Cargo.lock")) {
   $p = Join-Path $Dest $f; if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue; Ok "옛 Node 판 파일을 지웠어요: $f" }
 }
 if (-not $Test) { Remove-Item (Join-Path $env:USERPROFILE ".pes\worker") -Recurse -Force -ErrorAction SilentlyContinue }

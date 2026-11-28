@@ -109,7 +109,7 @@ OLD=kr.seliq.pes-worker
 if [[ -f "$AGENTS/$OLD.plist" ]]; then [[ -n $TEST ]] || launchctl bootout "gui/$(id -u)/$OLD" 2>/dev/null || true; rm -f "$AGENTS/$OLD.plist"; echo "  예전 등록(pes-worker)을 지웠어요"; fi
 if [[ -d "$HOME/.config/pes-worker" && ! -s "$HOME/.config/pes-bridge/token.json" && ! -s "$HOME/.config/pes-bridge/key" && -z "$(ls "$HOME/.config/pes-bridge/accounts" 2>/dev/null)" ]]; then mkdir -p "$HOME/.config/pes-bridge"; cp -p "$HOME/.config/pes-worker/"* "$HOME/.config/pes-bridge/" 2>/dev/null || true; chmod 600 "$HOME/.config/pes-bridge/"* 2>/dev/null || true; echo "  연결 토큰을 새 폴더로 옮겼어요"; fi
 # 옛 Node 판 파일(~/.pes/bridge 바로 아래의 저장소 복사본 · ~/.pes/worker). 연결 설정(~/.config/pes-bridge)은 건드리지 않는다
-for f in worker pes-scripts .github README.md RELAY.md LICENSE install.sh install.ps1 uninstall.sh uninstall.ps1 .rev .gitignore AGENTS.md Cargo.toml Cargo.lock; do
+for f in worker bridge pes-scripts .github README.md RELAY.md LICENSE install.sh install.ps1 uninstall.sh uninstall.ps1 .rev .gitignore AGENTS.md Cargo.toml Cargo.lock; do
   [[ -e "$DEST/$f" ]] && rm -rf "$DEST/$f" && echo "  옛 Node 판 파일을 지웠어요: $f"
 done
 rm -rf "$HOME/.pes/worker"

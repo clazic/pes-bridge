@@ -164,7 +164,8 @@ async fn run_one(
     let work = b.paths.work.join(acc);
     std::fs::create_dir_all(&work).context("작업 폴더를 만들지 못했어요")?;
     let deny = engine::deny_read_paths(&b.paths.home, &b.paths.conf, &b.paths.docs);
-    let key = b.pes.key().await?;
+    // 표(_lease): AI 가 도는 동안 이 토큰을 갱신하지 않는다
+    let (key, _lease) = b.pes.key_leased().await?;
     // Codex 「기본」: 브리지는 --ignore-user-config 로 띄우니 내 설정의 model 을 직접 넘긴다(Node 브리지 codexModel)
     let codex_default = if engine == Engine::Codex {
         crate::round::default_model(engine, &b.paths.home)
@@ -206,7 +207,7 @@ async fn run_one(
         }
         Engine::Codex => {
             env.push(("PES_MCP_TOKEN".to_string(), key));
-            engine::codex_task_args(&spec)
+            engine::codex_task_args(&spec, kind)
         }
         Engine::OpenCode => {
             let xdg_mine = std::env::var_os("XDG_CONFIG_HOME")
@@ -242,7 +243,7 @@ async fn run_one(
                 .join(format!("opencode-{}.json", kind.id()));
             write_private(
                 &cfg,
-                engine::opencode_task_config(&spec, carry)
+                engine::opencode_task_config(&spec, carry, kind)
                     .to_string()
                     .as_bytes(),
             )?;

@@ -48,10 +48,13 @@ pub fn query_get(q: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
+const WRONG_HTML: &str = "<meta charset=\"utf-8\"><p style=\"font:16px sans-serif;margin:40px\">이 주소는 지금 연결 중인 PES 브리지 로그인의 것이 아니에요. 브리지가 연 「허용」 화면에서 다시 해 주세요.</p>";
+
 const DONE_HTML: &str = "<meta charset=\"utf-8\"><p style=\"font:16px sans-serif;margin:40px\">PES 브리지를 연결했어요. 이 창은 닫아도 돼요.</p>";
 
-/// 127.0.0.1:<port> 에서 /callback 한 번을 받는다 → (code, state)
-async fn wait_callback(listener: tokio::net::TcpListener) -> Result<(String, String, String)> {
+/// 127.0.0.1:<port> 에서 이 로그인의 /callback(state 가 맞는 것)을 받는다 → (code, error)
+/// state 가 틀린 요청(다른 탭 · 낡은 주소 · 이 컴퓨터의 다른 프로그램)은 400 으로 돌려보내고 계속 기다린다
+async fn wait_callback(listener: tokio::net::TcpListener, state: &str) -> Result<(String, String)> {
     loop {
         let (mut s, _) = listener
             .accept()
@@ -90,6 +93,19 @@ async fn wait_callback(listener: tokio::net::TcpListener) -> Result<(String, Str
                 .await;
             continue;
         }
+        if query_get(q, "state").as_deref() != Some(state) {
+            let body = WRONG_HTML.as_bytes();
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.write_all(body).await;
+            line(
+                "이 로그인 창의 것이 아닌 요청(state 다름)을 받아 무시했어요 — 「허용」을 계속 기다려요",
+            );
+            continue;
+        }
         let body = DONE_HTML.as_bytes();
         let resp = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -99,7 +115,6 @@ async fn wait_callback(listener: tokio::net::TcpListener) -> Result<(String, Str
         let _ = s.write_all(body).await;
         return Ok((
             query_get(q, "code").unwrap_or_default(),
-            query_get(q, "state").unwrap_or_default(),
             query_get(q, "error_description")
                 .or_else(|| query_get(q, "error"))
                 .unwrap_or_default(),
@@ -156,11 +171,11 @@ pub async fn login(http: &reqwest::Client, base: &str, dir: &Path, open: bool) -
     } else {
         println!("AUTHORIZE_URL {u}");
     }
-    let (code, got_state, err) =
-        tokio::time::timeout(Duration::from_secs(600), wait_callback(listener))
+    let (code, err) =
+        tokio::time::timeout(Duration::from_secs(600), wait_callback(listener, &state))
             .await
             .map_err(|_| anyhow!("10분 안에 허용하지 않았어요"))??;
-    if got_state != state || code.is_empty() {
+    if code.is_empty() {
         bail!(
             "{}",
             if err.is_empty() {

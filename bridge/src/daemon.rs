@@ -119,7 +119,7 @@ pub async fn bridge_for(
     let pes = Arc::new(Pes::new(base.to_string(), acc)?);
     // clone: Arc — pes_local 서버와 라운드가 같은 PES 연결을 함께 쓴다
     // clone: 경로 — pes_local 서버는 따로 도는 작업이라 자기 몫의 홈 경로를 갖는다
-    let local = Local::start(
+    let (local, local_stop) = Local::start(
         Arc::clone(&pes),
         paths.docs.join(&pes.account.id),
         paths.home.clone(),
@@ -134,6 +134,7 @@ pub async fn bridge_for(
         limits: Limits::from_env(),
         vault: Vault::default(),
         relay: Arc::clone(relay),
+        _local_stop: local_stop,
     }))
 }
 
@@ -269,54 +270,92 @@ struct Live {
     handle: JoinHandle<()>,
 }
 
+/// 이 계정 키가 누구인지 PES 에 물은 결과
+enum Who {
+    Me(Value),
+    /// PES 가 이 연결을 받지 않는다(/mcp/me 401 · 토큰 갱신 거절) — 확실히 끊겼다
+    Dead,
+    /// 답을 받지 못했다(닿지 않음 · 5xx · 읽지 못함) — 끊겼는지 모른다
+    Unsure(String),
+}
+
+async fn who_is(sh: &Shared, acc: &Account) -> Who {
+    let key = match acc.key(&sh.http, &sh.base).await {
+        Ok(k) => k,
+        Err(e) if e.downcast_ref::<account::Rejected>().is_some() => return Who::Dead,
+        Err(e) => return Who::Unsure(format!("{e:#}")),
+    };
+    match account::ask_me(&sh.http, &sh.base, &key).await {
+        Ok(me) => Who::Me(me),
+        Err(401) => Who::Dead,
+        Err(0) => Who::Unsure("닿지 않음".to_string()),
+        Err(s) => Who::Unsure(format!("HTTP {s}")),
+    }
+}
+
 /// 계정 폴더를 보고 붙이고 · 떼고 · 같은 사람을 하나로
 async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut HashSet<String>) {
     let ids = account::ids(&sh.paths);
     live.retain(|id, l| {
-        if ids.contains(id) {
-            return true;
+        if !ids.contains(id) {
+            l.handle.abort();
+            line(&format!("[{id}] 계정을 뺐어요"));
+            return false;
         }
-        l.handle.abort();
-        line(&format!("[{id}] 계정을 뺐어요"));
-        false
+        // 계정 작업이 멈췄으면(일꾼을 만들지 못함 등) 표에서 빼 — 아래에서 다시 띄운다
+        if l.handle.is_finished() {
+            line(&format!("[{id}] 계정 작업이 멈춰 있어 다시 띄워요"));
+            return false;
+        }
+        true
     });
     for id in &ids {
         if live.contains_key(id) {
             continue;
         }
         let acc = account::open(&sh.paths, id);
-        let me = match acc.key(&sh.http, &sh.base).await {
-            Ok(k) => account::who(&sh.http, &sh.base, &k).await,
-            Err(_) => None,
-        };
-        let Some(me) = me else {
-            // 토큰이 끊겼다 — 같은 사람이 다른 폴더로 다시 붙었으면 이 폴더는 지운다(아니면 다시 붙이라고 한 번 알린다)
-            let old = account::saved_me(&acc.dir);
-            let twin = old.as_ref().is_some_and(|(uid, _)| {
-                ids.iter().any(|x| {
-                    x != id
-                        && account::saved_me(&sh.paths.accounts.join(x))
-                            .is_some_and(|(u, _)| &u == uid)
-                })
-            });
-            let who = old.as_ref().map_or(id.as_str(), |(_, e)| e.as_str());
-            if twin {
-                match std::fs::remove_dir_all(&acc.dir) {
-                    Ok(()) => line(&format!(
-                        "[{who}] 끊긴 예전 연결({id})을 지웠어요 — 같은 계정의 새 연결을 써요"
-                    )),
-                    Err(e) => line(&format!(
-                        "[{who}] 끊긴 예전 연결({id})을 지우지 못했어요: {e}"
-                    )),
+        let me = match who_is(sh, &acc).await {
+            Who::Me(m) => m,
+            Who::Unsure(why) => {
+                // PES 가 답하지 못했다(닿지 않음 · 5xx) — 끊긴 것인지 모르니 아무것도 지우지 않고 30초 뒤 다시 본다
+                if warned.insert(format!("?{id}")) {
+                    line(&format!(
+                        "[{id}] PES 에 이 연결을 확인하지 못했어요({why}) — 30초마다 다시 확인해요"
+                    ));
                 }
-            } else if warned.insert(id.to_string()) {
-                line(&format!(
-                    "[{who}] 연결이 끊겼어요 — 다시 붙이려면: pes-bridge --add (그 계정으로 「허용」)"
-                ));
+                continue;
             }
-            continue;
+            Who::Dead => {
+                warned.remove(&format!("?{id}"));
+                // PES 가 이 연결을 받지 않는다(401 · 갱신 거절) — 같은 사람이 다른 폴더로 다시 붙었으면 이 폴더는 지운다(아니면 다시 붙이라고 한 번 알린다)
+                let old = account::saved_me(&acc.dir);
+                let twin = old.as_ref().is_some_and(|(uid, _)| {
+                    ids.iter().any(|x| {
+                        x != id
+                            && account::saved_me(&sh.paths.accounts.join(x))
+                                .is_some_and(|(u, _)| &u == uid)
+                    })
+                });
+                let who = old.as_ref().map_or(id.as_str(), |(_, e)| e.as_str());
+                if twin {
+                    match std::fs::remove_dir_all(&acc.dir) {
+                        Ok(()) => line(&format!(
+                            "[{who}] 끊긴 예전 연결({id})을 지웠어요 — 같은 계정의 새 연결을 써요"
+                        )),
+                        Err(e) => line(&format!(
+                            "[{who}] 끊긴 예전 연결({id})을 지우지 못했어요: {e}"
+                        )),
+                    }
+                } else if warned.insert(id.to_string()) {
+                    line(&format!(
+                        "[{who}] 연결이 끊겼어요 — 다시 붙이려면: pes-bridge --add (그 계정으로 「허용」)"
+                    ));
+                }
+                continue;
+            }
         };
         warned.remove(id);
+        warned.remove(&format!("?{id}"));
         if let Err(e) = account::save_me(&acc.dir, &me) {
             line(&format!(
                 "[{id}] 누구인지(me.json)를 저장하지 못했어요: {e:#}"
@@ -330,12 +369,12 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
             .map(|(d, _)| d.to_string());
         if let Some(dup) = dup {
             // 같은 사람이 이미 붙어 있다 — 그쪽 토큰이 살아 있으면 이 폴더를 건너뛰고(30초 뒤 다시 본다), 끊겼으면 이 폴더로 바꾼다
+            // PES 가 그쪽 연결을 확실히 받지 않을 때(401 · 갱신 거절 · 다른 사람)만 바꾼다 — 답하지 못했으면 그대로 둔다
             let dacc = account::open(&sh.paths, &dup);
-            let alive = match dacc.key(&sh.http, &sh.base).await {
-                Ok(k) => account::who(&sh.http, &sh.base, &k)
-                    .await
-                    .is_some_and(|m| m.get("id") == Some(&uid)),
-                Err(_) => false,
+            let alive = match who_is(sh, &dacc).await {
+                Who::Me(m) => m.get("id") == Some(&uid),
+                Who::Unsure(_) => true,
+                Who::Dead => false,
             };
             if alive {
                 continue;

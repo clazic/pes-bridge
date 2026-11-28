@@ -22,6 +22,8 @@ pub struct Bridge {
     pub limits: Limits,
     pub vault: Vault,
     pub relay: Arc<Relay>,
+    /// pes_local 서버 — 일꾼(이 값)이 사라지면 함께 멈춘다
+    pub _local_stop: crate::local::Stop,
 }
 
 pub struct Group {
@@ -291,7 +293,10 @@ async fn run_group(b: &Bridge, g: &Group, why: &str) -> Result<()> {
         None => None,
     };
     let relay_token = relay.as_ref().map(|o| o.token.to_string());
-    let relay_run = relay.map(|o| RelayRun { env: o.env });
+    let relay_run = relay.map(|o| RelayRun {
+        env: o.env,
+        secrets: o.secrets,
+    });
     let _relay_guard = RelayGuard {
         b,
         token: relay_token,
@@ -404,7 +409,8 @@ async fn launch(b: &Bridge, g: &Group, why: &str, l: &Launch<'_>) -> Result<Outc
     std::fs::create_dir_all(&work).context("작업 폴더를 만들지 못했어요")?;
     let skills = b.paths.skill_dirs();
     let deny = engine::deny_read_paths(&b.paths.home, &b.paths.conf, &b.paths.docs);
-    let key = b.pes.key().await?;
+    // 표(_lease): AI 가 도는 동안 이 토큰을 갱신하지 않는다(갱신하면 PES 가 바로 끊어 도는 라운드가 401)
+    let (key, _lease) = b.pes.key_leased().await?;
     let picked = (!g.model.is_empty()).then_some(g.model.as_str());
     let fallback = if picked.is_none() {
         default_model(g.engine, &b.paths.home)

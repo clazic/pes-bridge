@@ -602,7 +602,15 @@ pub fn claude_task_args(s: &Spec, mcp_cfg: &Path, kind: Kind) -> Vec<String> {
     a
 }
 
-pub fn codex_task_args(s: &Spec) -> Vec<String> {
+/// 채팅 · 다듬기에서 쓰는 PES 도구 이름(mcp__pes__ 를 뗀 것) — Claude 목록(Kind::claude_tools)과 같다
+fn pes_tools(kind: Kind) -> Vec<&'static str> {
+    kind.claude_tools()
+        .iter()
+        .filter_map(|t| t.strip_prefix("mcp__pes__"))
+        .collect()
+}
+
+pub fn codex_task_args(s: &Spec, kind: Kind) -> Vec<String> {
     let mut a: Vec<String> = [
         "exec",
         "--json",
@@ -681,6 +689,16 @@ pub fn codex_task_args(s: &Spec) -> Vec<String> {
         "shell_environment_policy.exclude=[\"PES_MCP_TOKEN\"]".to_string(),
         "-c".to_string(),
         "mcp_servers.pes.default_tools_approval_mode=\"approve\"".to_string(),
+        // PES 도구는 Claude 와 같은 목록만(채팅 · 다듬기 갈래마다)
+        "-c".to_string(),
+        format!(
+            "mcp_servers.pes.enabled_tools=[{}]",
+            pes_tools(kind)
+                .iter()
+                .map(|t| toml_str(t))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         "-C".to_string(),
         crate::paths::slash(s.work),
         "-".to_string(),
@@ -689,7 +707,7 @@ pub fn codex_task_args(s: &Spec) -> Vec<String> {
 }
 
 /// OpenCode 설정(채팅 · 다듬기) — PES 하나, 웹 · 셸 · 파일 고치기 · 작업 폴더 밖 읽기 모두 끈다
-pub fn opencode_task_config(s: &Spec, carry: Map<String, Value>) -> Value {
+pub fn opencode_task_config(s: &Spec, carry: Map<String, Value>, kind: Kind) -> Value {
     let mut cfg = carry;
     cfg.insert(
         "$schema".to_string(),
@@ -702,11 +720,15 @@ pub fn opencode_task_config(s: &Spec, carry: Map<String, Value>) -> Value {
         "mcp".to_string(),
         json!({ "pes": { "type": "remote", "url": format!("{}/mcp", s.base), "headers": { "Authorization": "Bearer {env:PES_MCP_TOKEN}" }, "oauth": false, "enabled": true } }),
     );
-    cfg.insert(
-        "permission".to_string(),
-        json!({ "edit": "deny", "webfetch": "deny", "websearch": "deny", "task": "deny", "execute": "deny", "automation": "deny", "generate_image": "deny", "generate_video": "deny",
-                "external_directory": { "*": "deny" }, "bash": { "*": "deny" } }),
-    );
+    let mut perm = json!({ "edit": "deny", "webfetch": "deny", "websearch": "deny", "task": "deny", "execute": "deny", "automation": "deny", "generate_image": "deny", "generate_video": "deny",
+                "external_directory": { "*": "deny" }, "bash": { "*": "deny" }, "pes_*": "deny" });
+    // PES 도구(OpenCode 이름 pes_<도구>)는 Claude 와 같은 목록만 연다
+    if let Some(p) = perm.as_object_mut() {
+        for t in pes_tools(kind) {
+            p.insert(format!("pes_{t}"), json!("allow"));
+        }
+    }
+    cfg.insert("permission".to_string(), perm);
     Value::Object(cfg)
 }
 
@@ -860,6 +882,51 @@ mod tests {
     }
 
     #[test]
+    fn task_pes_tools_are_limited_like_claude() {
+        let (w, d, h) = (Path::new("/w"), Path::new("/d"), Path::new("/h"));
+        let s = spec(w, d, h, false);
+        for kind in [Kind::Chat, Kind::Polish] {
+            let want: Vec<&str> = kind
+                .claude_tools()
+                .iter()
+                .filter_map(|t| t.strip_prefix("mcp__pes__"))
+                .collect();
+            assert!(!want.is_empty());
+            let list = want
+                .iter()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            let c = codex_task_args(&s, kind);
+            assert!(
+                c.contains(&format!("mcp_servers.pes.enabled_tools=[{list}]")),
+                "Codex 도 Claude 와 같은 PES 도구만: {c:?}"
+            );
+            let o = opencode_task_config(&s, Map::new(), kind);
+            let perm = o.get("permission").ok_or("permission");
+            let perm = perm.map_or(&Value::Null, |p| p);
+            assert_eq!(
+                perm.get("pes_*"),
+                Some(&json!("deny")),
+                "그 밖의 PES 도구는 막아요"
+            );
+            for t in &want {
+                assert_eq!(perm.get(format!("pes_{t}")), Some(&json!("allow")), "{t}");
+            }
+            for t in [
+                "answer_chat",
+                "update_item",
+                "submit_polish",
+                "submit_round",
+            ] {
+                if !want.contains(&t) {
+                    assert_ne!(perm.get(format!("pes_{t}")), Some(&json!("allow")), "{t}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chat_and_polish_have_no_research_or_web() {
         let (w, d, h) = (Path::new("/w"), Path::new("/d"), Path::new("/h"));
         let s = spec(w, d, h, false);
@@ -885,14 +952,14 @@ mod tests {
         );
         let m = claude_task_mcp("https://pes.example", "k");
         assert!(m.pointer("/mcpServers/pes_local").is_none());
-        let c = codex_task_args(&s).join(" ");
+        let c = codex_task_args(&s, Kind::Chat).join(" ");
         assert!(
             c.contains("web_search=\"disabled\"")
                 && c.contains("network={enabled=false}")
                 && !c.contains("pes_local")
         );
         assert!(c.contains("\"/h\"=\"deny\""));
-        let o = opencode_task_config(&s, Map::new());
+        let o = opencode_task_config(&s, Map::new(), Kind::Chat);
         for k in ["webfetch", "websearch", "edit", "task"] {
             assert_eq!(
                 o.pointer(&format!("/permission/{k}")),

@@ -66,12 +66,23 @@ pub fn relay_tool(cli_tool: &str) -> Option<&'static str> {
     }
 }
 
+/// 보낼 수 있는 기관 호스트인지. 글자는 [a-z0-9.-]+(:숫자)? 만 받는다 — 역슬래시 · @ · % 같은 글자는
+/// 주소 해석기가 다른 호스트로 읽을 수 있다(evil.com\.kosis.kr → evil.com)
 pub fn host_ok(tool: &str, host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    let h = h
-        .rsplit_once(':')
-        .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
-        .map_or(h.as_str(), |(a, _)| a);
+    let (name, port) = h.split_once(':').unwrap_or((h.as_str(), ""));
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-');
+    let port_ok = h
+        .contains(':')
+        .then_some(port)
+        .is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    if !name_ok || !port_ok {
+        return false;
+    }
+    let h = name;
     TOOLS
         .iter()
         .find(|t| t.0 == tool)
@@ -302,12 +313,12 @@ pub struct Opened {
     pub env: Vec<(String, String)>,
     /// 중계 도구 이름 → 키 수
     pub counts: HashMap<&'static str, usize>,
+    /// 이 실행의 실제 키 → 자리표시(CLI 출력에서도 지운다 — 중계가 지우지 못하는 글 아닌 · 압축 응답이 CLI 를 거쳐 나올 때)
+    pub secrets: Vec<(String, String)>,
 }
 
 impl Relay {
     pub async fn start() -> anyhow::Result<Arc<Self>> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
         let upstream = if cfg!(debug_assertions) {
             std::env::var("PES_RELAY_TEST_UPSTREAM")
                 .ok()
@@ -315,6 +326,13 @@ impl Relay {
         } else {
             None
         };
+        Self::start_with(upstream).await
+    }
+
+    /// upstream: 기관 대신 보낼 곳(시험만 — 배포 빌드의 start 는 늘 None)
+    pub async fn start_with(upstream: Option<String>) -> anyhow::Result<Arc<Self>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
         if let Some(u) = &upstream {
             line(&format!(
                 "시험 설정: 로컬 중계가 기관 대신 {u} 로 보내요(PES_RELAY_TEST_UPSTREAM, 디버그 빌드만)"
@@ -355,6 +373,7 @@ impl Relay {
             "PES_RELAY_URL".to_string(),
             format!("http://127.0.0.1:{}", self.port),
         )];
+        let mut secrets = Vec::new();
         for (t, e, _, _) in TOOLS {
             let src = tools.get(t);
             let p = Pool {
@@ -373,6 +392,7 @@ impl Relay {
                 extra: src.map(|p| p.extra.to_string()).unwrap_or_default(),
             };
             env.push((format!("PES_RELAY_{e}_KEYS"), p.keys.len().to_string()));
+            secrets.extend(secrets_of(&p));
             counts.insert(t, p.keys.len());
             pools.insert(t, p);
         }
@@ -385,7 +405,13 @@ impl Relay {
                 usage: Mutex::new(HashMap::new()),
             }),
         );
-        Opened { token, env, counts }
+        secrets.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
+        Opened {
+            token,
+            env,
+            counts,
+            secrets,
+        }
     }
 
     /// 실행을 닫는다 → 그 실행의 키별 호출 수 {도구: [{id, calls, errors, limited}]}(쓴 키만). 그 뒤 토큰은 401
@@ -563,20 +589,34 @@ async fn handle(
     };
     let rmethod =
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut req = relay.http.request(rmethod, &url).headers(out_headers);
+    let url = match reqwest::Url::parse(&url) {
+        Ok(u) => u,
+        Err(_) => return fail(StatusCode::BAD_REQUEST, "중계 주소가 맞지 않아요."),
+    };
+    // 해석한 뒤에도 같은 기관 호스트인지 다시 본다(사용자 정보 · 다른 호스트로 읽히는 주소는 보내지 않는다)
+    if relay.upstream.is_none()
+        && (!url.host_str().is_some_and(|h| host_ok(tool, h))
+            || !url.username().is_empty()
+            || url.password().is_some())
+    {
+        return fail(
+            StatusCode::FORBIDDEN,
+            &format!("{tool} 중계로는 {up_host} 에 보낼 수 없어요."),
+        );
+    }
+    let mut req = relay.http.request(rmethod, url).headers(out_headers);
     if !send_body.is_empty() {
         req = req.body(send_body);
     }
     let secrets = secrets_of(pool);
+    // 키 자리표시를 쓴 요청만 그 키의 사용량에 센다(키 없이 부르는 곳 — 법령 nts 등 — 은 세지 않는다)
     let count = |status: u16| {
+        if used.is_empty() {
+            return;
+        }
         let mut u = lock(&run.usage);
         let list = u.entry(tname).or_default();
-        let idx: Vec<usize> = if used.is_empty() {
-            vec![0]
-        } else {
-            used.iter().copied().collect()
-        };
-        for i in idx {
+        for i in used.iter().copied() {
             if list.len() <= i {
                 list.resize(i + 1, None);
             }
@@ -596,7 +636,9 @@ async fn handle(
         Ok(r) => r,
         Err(e) => {
             count(502);
-            let why = crate::local::error_chain(&e);
+            // 오류 글에는 키를 채운 주소가 실린다 — 주소를 빼고, 남은 글에서도 키를 지운다
+            let why = crate::local::error_chain(&e.without_url());
+            let why = String::from_utf8_lossy(&scrub_bytes(why.as_bytes(), &secrets)).into_owned();
             return fail(
                 StatusCode::BAD_GATEWAY,
                 &format!(
@@ -811,6 +853,122 @@ mod tests {
             st("/kosis/https/kosis.kr/x", &o.token).await?,
             (401, true),
             "닫은 실행의 토큰은 죽는다"
+        );
+        Ok(())
+    }
+
+    /// 시험용 기관 서버 — 늘 200 「ok」
+    async fn agency_ok() -> anyhow::Result<String> {
+        let app = Router::new().fallback(any(|| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", l.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        Ok(base)
+    }
+
+    /// 중계에 날 요청 한 줄(주소를 고치지 않고 그대로) → 응답 전체 글
+    async fn raw_get(port: u16, token: &str, target: &str) -> anyhow::Result<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let req = format!(
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-PES-Relay-Token: {token}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    #[tokio::test]
+    async fn unreachable_agency_error_has_no_key() -> anyhow::Result<()> {
+        // 닿지 않는 기관(포트 1) — 오류 글에 키를 채운 주소가 실리면 안 된다
+        let r = Relay::start_with(Some("http://127.0.0.1:1".to_string())).await?;
+        let mut tools = Tools::new();
+        tools.insert("kosis".to_string(), pool(""));
+        let o = r.open(&tools);
+        let ans = raw_get(
+            r.port,
+            &o.token,
+            "/kosis/https/kosis.kr/x?k=__PES_KEY_0__&s=__PES_SECRET_0__&t=__PES_KEY_1__",
+        )
+        .await?;
+        assert!(ans.starts_with("HTTP/1.1 502"), "{ans}");
+        assert!(ans.contains("기관 서버에 닿지 않아요"), "{ans}");
+        for k in ["KEY+zero", "KEY%2Bzero", "SEC0secret", "KEYone4567"] {
+            assert!(!ans.contains(k), "응답에 키({k})가 없어야 해요: {ans}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn odd_hosts_are_refused() {
+        // 역슬래시 · 사용자 정보 · 퍼센트 꼴 · 빈 칸 — 주소 해석기가 다른 호스트로 읽을 수 있는 글자는 받지 않는다
+        for h in [
+            "127.0.0.1:1\\.kosis.kr",
+            "evil.example\\.kosis.kr",
+            "evil.com@kosis.kr",
+            "evil.com%5c.kosis.kr",
+            "evil.com%2f.kosis.kr",
+            "evil.com/.kosis.kr",
+            "evil.com?.kosis.kr",
+            "evil.com#.kosis.kr",
+            "kosis.kr:443:1",
+            "kosis.kr:",
+            " kosis.kr",
+        ] {
+            assert!(!host_ok("kosis", h), "{h}");
+        }
+        assert!(host_ok("kosis", "kosis.kr:8443") && host_ok("sgis", "sgisapi.kostat.go.kr"));
+    }
+
+    #[tokio::test]
+    async fn backslash_host_is_not_relayed() -> anyhow::Result<()> {
+        // 리뷰가 재현한 우회(evil\.kosis.kr → 주소 해석기는 evil 로 보낸다) — 403 이어야 하고 키가 실리지 않는다
+        let r = Relay::start().await?;
+        let mut tools = Tools::new();
+        tools.insert("kosis".to_string(), pool(""));
+        let o = r.open(&tools);
+        let ans = raw_get(
+            r.port,
+            &o.token,
+            "/kosis/https/127.0.0.1:1\\.kosis.kr/x?k=__PES_KEY_0__",
+        )
+        .await?;
+        assert!(ans.starts_with("HTTP/1.1 403"), "{ans}");
+        assert!(
+            !ans.contains("KEY%2Bzero") && !ans.contains("KEY+zero"),
+            "{ans}"
+        );
+        assert!(
+            r.close(&o.token).is_empty(),
+            "보내지 않은 요청은 세지 않아요"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_without_placeholder_are_not_counted() -> anyhow::Result<()> {
+        let up = agency_ok().await?;
+        let r = Relay::start_with(Some(up)).await?;
+        let mut tools = Tools::new();
+        tools.insert("kosis".to_string(), pool(""));
+        let o = r.open(&tools);
+        let ans = raw_get(r.port, &o.token, "/kosis/https/kosis.kr/x?a=1").await?;
+        assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+        assert!(
+            r.close(&o.token).is_empty(),
+            "키 자리표시가 없는 요청은 키 사용량에 세지 않아요"
+        );
+        let o = r.open(&tools);
+        let ans = raw_get(r.port, &o.token, "/kosis/https/kosis.kr/x?k=__PES_KEY_1__").await?;
+        assert!(ans.starts_with("HTTP/1.1 200"), "{ans}");
+        let u = r.close(&o.token);
+        assert_eq!(
+            u.get("kosis"),
+            Some(&json!([{ "id": 12, "calls": 1, "errors": 0, "limited": 0 }])),
+            "쓴 키만 센다"
         );
         Ok(())
     }
