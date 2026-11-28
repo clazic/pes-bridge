@@ -30,6 +30,8 @@ pub struct Shared {
     pub relay: Arc<Relay>,
     pub http: reqwest::Client,
     pub machine: String,
+    /// 컴퓨터 이름 · OS 판 · MAC(켤 때 한 번 읽음)
+    pub host: crate::device::HostFacts,
     /// 지금 도는 일 수(라운드 · 채팅 · 다듬기, 모든 계정) — 업데이터(티켓 24)가 「쉬는 중」을 볼 자리
     pub busy: Arc<AtomicUsize>,
 }
@@ -52,15 +54,20 @@ impl Drop for Busy {
 }
 
 /// 이 컴퓨터 정보(POST /mcp/computer) — Node 브리지 deviceInfo 와 같은 이름의 칸
-pub fn device_info(machine: &str, account: &str) -> Value {
+pub fn device_info(machine: &str, host: &crate::device::HostFacts, account: &str) -> Value {
     let engines: Vec<&str> = [Engine::Claude, Engine::Codex, Engine::OpenCode]
         .iter()
         .filter(|e| e.bin().is_some())
         .map(|e| e.id())
         .collect();
-    json!({ "machine": machine, "hostname": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_default(),
+    let macs: Vec<Value> = host
+        .macs
+        .iter()
+        .map(|(i, m)| json!({ "iface": i, "mac": m }))
+        .collect();
+    json!({ "machine": machine, "hostname": host.hostname,
         "os_user": std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default(),
-        "macs": [], "primary_mac": "", "platform": std::env::consts::OS, "os_version": "", "arch": std::env::consts::ARCH,
+        "macs": macs, "primary_mac": host.primary_mac, "platform": std::env::consts::OS, "os_version": host.os_version, "arch": std::env::consts::ARCH,
         "bridge_ver": pes::VERSION, "node_ver": "", "engines": engines, "account": account })
 }
 
@@ -221,7 +228,7 @@ async fn account_main(sh: Arc<Shared>, acc: Account) {
 
 async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
     let b = bridge_for(&sh.base, &sh.paths, &sh.relay, acc).await?;
-    let info = device_info(&sh.machine, &b.pes.account.id);
+    let info = device_info(&sh.machine, &sh.host, &b.pes.account.id);
     wait_allowed(&b.pes, &info, false).await;
     let mut set = JoinSet::new();
     let (tx, mut rx) = mpsc::channel::<Work>(64);

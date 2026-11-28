@@ -129,6 +129,157 @@ pub async fn machine_id(conf: &Path) -> String {
     hex::encode(h).chars().take(32).collect()
 }
 
+/// 이 컴퓨터 이름 · OS 판 · MAC — Node 브리지 deviceInfo 와 같은 값.
+/// Node 판에서 옮겨 와도 PES 「PES 브리지 컴퓨터」 · 「내 컴퓨터」 기록(같은 기기 ID 줄을 덮어쓴다)이 비지 않게 한다.
+/// 읽지 못한 칸은 빈 글자로 둔다(연결은 막지 않는다).
+#[derive(Debug, Default, PartialEq)]
+pub struct HostFacts {
+    pub hostname: String,
+    pub os_version: String,
+    /// (인터페이스, 소문자 aa:bb:.. 꼴 MAC)
+    pub macs: Vec<(String, String)>,
+    pub primary_mac: String,
+}
+
+/// 켤 때 한 번 읽는다(명령마다 5초 상한)
+pub async fn host_facts() -> HostFacts {
+    let mut hostname = run1("hostname", &[]).await.trim().to_string();
+    if hostname.is_empty() {
+        hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_default();
+    }
+    let os_version = if cfg!(target_os = "macos") {
+        run1("/usr/bin/sw_vers", &["-productVersion"])
+            .await
+            .trim()
+            .to_string()
+    } else if cfg!(windows) {
+        windows_ver(&run1("cmd", &["/C", "ver"]).await)
+    } else {
+        run1("uname", &["-r"]).await.trim().to_string()
+    };
+    let macs = if cfg!(target_os = "macos") {
+        macs_networksetup(&run1("/usr/sbin/networksetup", &["-listallhardwareports"]).await)
+    } else if cfg!(windows) {
+        macs_getmac(&run1("getmac", &["/fo", "csv", "/nh", "/v"]).await)
+    } else {
+        macs_sysfs()
+    };
+    let primary_mac = primary(&macs);
+    HostFacts {
+        hostname,
+        os_version,
+        macs,
+        primary_mac,
+    }
+}
+
+/// 가상 · 내부 인터페이스(Node 판과 같은 거르기)와 감춘 주소(02:00:00:00:00:00)는 뺀다
+fn keep_mac(iface: &str, mac: &str) -> bool {
+    let virt = [
+        "utun", "awdl", "llw", "bridge", "vmnet", "veth", "docker", "lo",
+    ];
+    let hidden = mac == "00:00:00:00:00:00" || mac == "02:00:00:00:00:00";
+    let ok_form = mac.len() == 17
+        && mac
+            .split(':')
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+    ok_form && !hidden && !virt.iter().any(|v| iface.starts_with(v))
+}
+
+fn push_mac(out: &mut Vec<(String, String)>, iface: &str, mac: &str) {
+    let mac = mac.trim().replace('-', ":").to_ascii_lowercase();
+    if keep_mac(iface, &mac) && !out.iter().any(|(_, m)| *m == mac) && out.len() < 12 {
+        out.push((iface.to_string(), mac));
+    }
+}
+
+/// macOS networksetup -listallhardwareports 출력(「Device: en0」 다음 줄 「Ethernet Address: ..」)
+fn macs_networksetup(out: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut dev: Option<&str> = None;
+    for l in out.lines() {
+        let l = l.trim();
+        if let Some(d) = l.strip_prefix("Device:") {
+            dev = Some(d.trim());
+        } else if let (Some(m), Some(d)) = (l.strip_prefix("Ethernet Address:"), dev) {
+            push_mac(&mut v, d, m);
+            dev = None;
+        }
+    }
+    v
+}
+
+/// Windows getmac /fo csv /nh /v 출력("연결 이름","어댑터","실제 주소","전송 이름") — 가상 어댑터는 뺀다
+fn macs_getmac(out: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for l in out.lines() {
+        let cols: Vec<&str> = l
+            .split("\",\"")
+            .map(|c| c.trim_matches('"').trim())
+            .collect();
+        let (Some(name), Some(adapter), Some(mac)) = (cols.first(), cols.get(1), cols.get(2))
+        else {
+            continue;
+        };
+        let a = adapter.to_ascii_lowercase();
+        if ["virtual", "vmware", "hyper-v", "loopback", "vethernet"]
+            .iter()
+            .any(|x| a.contains(x) || name.to_ascii_lowercase().contains(x))
+        {
+            continue;
+        }
+        push_mac(&mut v, name, mac);
+    }
+    v
+}
+
+/// Linux /sys/class/net/<이름>/address
+fn macs_sysfs() -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/class/net") else {
+        return v;
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    for n in names {
+        if let Ok(m) = std::fs::read_to_string(format!("/sys/class/net/{n}/address")) {
+            push_mac(&mut v, &n, &m);
+        }
+    }
+    v
+}
+
+/// 대표 MAC — en0 · eth0 · Ethernet · Wi-Fi 가 있으면 그것, 없으면 첫 번째(Node 판과 같다)
+fn primary(macs: &[(String, String)]) -> String {
+    let main = |i: &str| {
+        let l = i.to_ascii_lowercase();
+        ["en0", "eth0", "ethernet", "wi-fi", "wifi"]
+            .iter()
+            .any(|p| l.starts_with(p))
+    };
+    macs.iter()
+        .find(|(i, _)| main(i))
+        .or_else(|| macs.first())
+        .map(|(_, m)| m.to_string())
+        .unwrap_or_default()
+}
+
+/// 「Microsoft Windows [Version 10.0.22631.4460]」 → 「10.0.22631」(Node os.release() 꼴)
+fn windows_ver(out: &str) -> String {
+    let Some(i) = out.find(|c: char| c.is_ascii_digit()) else {
+        return String::new();
+    };
+    let ver: String = out[i..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    ver.split('.').take(3).collect::<Vec<_>>().join(".")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +297,49 @@ mod tests {
         let s = Signature::from_slice(&sig)?;
         vk.verify(b"pes-evidence\n1\nn\nr", &s)?;
         Ok(())
+    }
+    #[test]
+    fn macs_from_networksetup() {
+        let out = "Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: A4:83:E7:00:11:22\n\nHardware Port: Thunderbolt Bridge\nDevice: bridge0\nEthernet Address: 36:00:00:00:00:01\n\nHardware Port: USB LAN\nDevice: en7\nEthernet Address: 02:00:00:00:00:00\n\nHardware Port: Ethernet\nDevice: en1\nEthernet Address: a4:83:e7:00:11:22\n";
+        let m = macs_networksetup(out);
+        assert_eq!(
+            m,
+            vec![("en0".to_string(), "a4:83:e7:00:11:22".to_string())],
+            "다리 · 감춘 주소 · 겹친 주소는 뺀다"
+        );
+        assert_eq!(primary(&m), "a4:83:e7:00:11:22");
+    }
+
+    #[test]
+    fn macs_from_getmac() {
+        let out = "\"Ethernet\",\"Intel(R) Ethernet Connection\",\"00-1A-2B-3C-4D-5E\",\"\\Device\\Tcpip_{X}\"\r\n\"vEthernet (WSL)\",\"Hyper-V Virtual Ethernet Adapter\",\"00-15-5D-00-00-01\",\"\\Device\\Tcpip_{Y}\"\r\n\"Wi-Fi 2\",\"Realtek Wireless\",\"N/A\",\"Media disconnected\"\r\n\"Wi-Fi\",\"Intel Wireless\",\"70-1A-2B-3C-4D-5F\",\"\\Device\\Tcpip_{Z}\"\r\n";
+        let m = macs_getmac(out);
+        assert_eq!(
+            m,
+            vec![
+                ("Ethernet".to_string(), "00:1a:2b:3c:4d:5e".to_string()),
+                ("Wi-Fi".to_string(), "70:1a:2b:3c:4d:5f".to_string())
+            ]
+        );
+        assert_eq!(primary(&m), "00:1a:2b:3c:4d:5e");
+        assert_eq!(primary(&[]), "");
+    }
+
+    #[test]
+    fn windows_version_like_node() {
+        assert_eq!(
+            windows_ver("\r\nMicrosoft Windows [Version 10.0.22631.4460]\r\n"),
+            "10.0.22631"
+        );
+        assert_eq!(windows_ver(""), "");
+    }
+
+    #[tokio::test]
+    async fn host_facts_reads_this_computer() {
+        let h = host_facts().await;
+        assert!(!h.hostname.is_empty(), "컴퓨터 이름을 읽는다");
+        if cfg!(target_os = "macos") {
+            assert!(!h.os_version.is_empty(), "macOS 판을 읽는다");
+        }
     }
 }

@@ -264,9 +264,10 @@ async fn once(paths: paths::Paths, base: &str) -> Result<ExitCode> {
         .context("로컬 중계를 열지 못했어요")?;
     let b = daemon::bridge_for(base, &paths, &relay, acc).await?;
     let machine = device::machine_id(&paths.conf).await;
+    let host = device::host_facts().await;
     if !daemon::wait_allowed(
         &b.pes,
-        &daemon::device_info(&machine, &b.pes.account.id),
+        &daemon::device_info(&machine, &host, &b.pes.account.id),
         true,
     )
     .await
@@ -323,6 +324,7 @@ async fn real_main() -> Result<ExitCode> {
             .context("로컬 중계를 열지 못했어요")?,
         http: http()?,
         machine,
+        host: device::host_facts().await,
         busy: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     daemon::run(sh).await?;
