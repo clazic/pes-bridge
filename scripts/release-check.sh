@@ -12,7 +12,9 @@ fi
 bad=0
 for exe in "$@"; do
   # 답하지 않거나 실패하는 실행 파일도 아래에서 거부한다(set -e 로 여기서 끝나지 않게)
-  info=$("$exe" --build-info 2>/dev/null | head -n 1) || info=""
+  # 파이프 없이 받아 실행 파일의 종료 코드를 본다(POSIX sh 에는 pipefail 이 없다) — 실패하면 첫 줄이 있어도 거부
+  info=$("$exe" --build-info 2>/dev/null) || info=""
+  info=$(printf '%s\n' "$info" | head -n 1)
   if [ -z "$info" ]; then
     echo "거부: $exe — --build-info 에 답하지 않아요" >&2
     bad=1

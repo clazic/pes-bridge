@@ -1306,6 +1306,22 @@ mod t {
                 !o.status.success(),
                 "dash 에서 --build-info 없는 실행 파일을 받아 줌",
             )?;
+            // 운영 꼴 줄을 찍고도 실패로 끝나는 실행 파일은 거부(pipefail 이 하던 일)
+            let liar = dir.path().join("liar");
+            put_exe(
+                &liar,
+                b"#!/bin/sh\necho 'pes-bridge 0.2.0 trust=production production_keys=1 platform=x'\nexit 7\n",
+            )?;
+            for shell in [dash, Path::new("/bin/sh")] {
+                let o = std::process::Command::new(shell)
+                    .arg(&sh)
+                    .arg(&liar)
+                    .output()?;
+                ensure(
+                    !o.status.success(),
+                    &format!("{}: 실패로 끝난 실행 파일을 받아 줌", shell.display()),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1338,9 +1354,13 @@ mod t {
             "release-build.yml 에 인텔 Mac 러너(macos-15-intel)가 없음",
         )?;
         let rc = std::fs::read_to_string(root.join("scripts/release-check.sh"))?;
+        // (브리지 재검수 3 · 4) #!/bin/sh 로 도니 pipefail 은 쓰지 않는다(dash 에 없음) — 대신 set -eu 와 파이프 없는 종료 코드 확인
         ensure(
-            rc.contains("set -euo pipefail"),
-            "release-check.sh 가 set -euo pipefail 이 아님",
+            rc.starts_with("#!/bin/sh")
+                && rc.contains("\nset -eu\n")
+                && !rc.contains("-o pipefail")
+                && !rc.contains("set -euo"),
+            "release-check.sh 가 #!/bin/sh · set -eu(pipefail 없음)가 아님",
         )?;
         Ok(())
     }
