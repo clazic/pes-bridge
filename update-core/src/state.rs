@@ -67,6 +67,9 @@ pub struct UpdateState {
     pub reinstall_noted_at: Option<u64>,
     #[serde(default)]
     pub waiting_noted: bool,
+    /// 건강 확인을 「PES 에 닿지 않음」으로 미룬 수(업데이터는 PES 에 닿는데 새 판만 닿지 않는다고 할 때만 센다 — 끝없이 미루지 않게)
+    #[serde(default)]
+    pub health_waits: u32,
     #[serde(default)]
     pub events: Vec<Event>,
 }

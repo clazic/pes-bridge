@@ -43,7 +43,19 @@ mod t {
             if control::serve(&ctrl, &l).await.is_err() {
                 return 5;
             }
-            if mode != "notready" {
+            // offline: PES 에 닿지 않아 준비되지 않은 판(교체 순간 PES 가 끊김 흉내) — fake-pes-up 파일이 생기면 준비됨
+            let pes_up = l.root.join("fake-pes-up");
+            if mode == "offline" {
+                ctrl.set_state(RunState::Offline);
+                // clone: Arc — PES 돌아옴 감시 작업이 같은 제어 상태를 쓴다
+                let c3 = Arc::clone(&ctrl);
+                tokio::spawn(async move {
+                    while !pes_up.exists() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    c3.set_state(RunState::Ready);
+                });
+            } else if mode != "notready" {
                 ctrl.set_state(RunState::Ready);
             }
             ctrl.set_live(mode == "live");
@@ -375,6 +387,12 @@ mod t {
             self.updater(&["check", "--now"], &[], true).await
         }
 
+        /// PES 에 닿는 확인(PES_BASE = 가짜 배포 서버 — 아무 답이나 오면 닿는 것). 준비되지 못한 판을 판 탓으로 보는 시험에 쓴다
+        async fn check_pes_up(&self) -> Result<(i32, String)> {
+            let base = self.base.to_string();
+            self.updater(&["check", "--now"], &[("PES_BASE", &base)], true).await
+        }
+
         fn state(&self) -> Result<Value> {
             Ok(serde_json::from_slice(&std::fs::read(self.layout().update_json())?)?)
         }
@@ -527,7 +545,7 @@ mod t {
     async fn broken(k: &Keys, mode: &str, reason: &str) -> Result<Env> {
         let e = Env::new(k, "ok").await?;
         e.publish(k, "0.2.0", mode, Pub::default())?;
-        let (code, err) = e.check().await?;
+        let (code, err) = e.check_pes_up().await?;
         ensure(code == 1 && err.contains(reason), &format!("{mode}: 코드 {code}, 이유 {reason} 없음: {err}"))?;
         ensure(e.bin_version().await? == "rust-0.1.0", &format!("{mode}: bin 이 옛 판으로 돌아오지 않음"))?;
         ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), &format!("{mode}: 옛 판이 돌고 있지 않음"))?;
@@ -581,7 +599,8 @@ mod t {
     async fn u17_rollback_under_keepalive(k: &Keys) -> Result<()> {
         let e = Env::new_with(k, "ok", true).await?;
         e.publish(k, "0.2.0", "notready", Pub::default())?;
-        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_SERVICE", "keepalive")], true).await?;
+        let base = e.base.to_string();
+        let (code, err) = e.updater(&["check", "--now"], &[("PES_UPDATE_SERVICE", "keepalive"), ("PES_BASE", &base)], true).await?;
         ensure(code == 1 && err.contains("not_ready"), &format!("not_ready 되돌림 아님: {code} {err}"))?;
         ensure(e.bin_version().await? == "rust-0.1.0", "bin 이 옛 판으로 돌아오지 않음")?;
         ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), &format!("관리자가 옛 판을 켜지 않음(새 판이 다시 켜짐): {err}"))?;
@@ -906,6 +925,44 @@ mod t {
         Ok(())
     }
 
+    /// (재검수 1) 교체 순간 PES 가 끊겨 새 판이 준비 시간 안에 「준비됨」이 되지 못함 — PES 에 닿지 않으면 판 탓이 아니다.
+    /// bad 로 적지 않고 되돌리지도 않고 기다린다(health_wait). PES 가 돌아오면 다음 실행이 마저 확인해 done.
+    async fn u24_pes_down_at_swap(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "offline", Pub::default())?;
+        // PES_BASE 는 닿지 않는 주소(기본)
+        let (code, err) = e.check().await?;
+        ensure(e.bad().get("0.2.0").is_none(), &format!("PES 가 끊겼을 뿐인데 bad-versions: {} / {err}", e.bad()))?;
+        ensure(!err.contains("rollback"), &format!("PES 가 끊겼을 뿐인데 되돌림: {err}"))?;
+        ensure(code == 2, &format!("기다림(2)이 아님: {code} {err}"))?;
+        ensure(e.bin_version().await? == "rust-0.2.0", "bin 이 새 판이 아님")?;
+        ensure(e.state()?["phase"] == "health_wait", &format!("phase {}", e.state()?["phase"]))?;
+        // PES 가 돌아옴 → 다음 실행이 정리 단계에서 건강 확인을 마저 한다
+        std::fs::write(e.home.join("fake-pes-up"), b"1")?;
+        let (code2, err2) = e.check().await?;
+        ensure(code2 == 0, &format!("PES 돌아온 뒤: {code2} {err2}"))?;
+        ensure(e.state()?["phase"] == "done", &format!("phase {}", e.state()?["phase"]))?;
+        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.2.0"), "새 판이 돌지 않음")?;
+        ensure(e.bad().get("0.2.0").is_none(), "bad-versions")?;
+        Ok(())
+    }
+
+    /// (재검수 1) 업데이터는 PES 에 닿는데 새 판만 「PES 에 닿지 않음(offline)」이라고 하면 3번까지만 미루고, 그다음은 판 탓(not_ready)으로 되돌린다
+    async fn u25_offline_wait_is_bounded(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "offline", Pub::default())?;
+        for i in 1..=3 {
+            let (code, err) = e.check_pes_up().await?;
+            ensure(code == 2 && err.contains("pes_unreachable"), &format!("{i}번째: 기다림이 아님 {code} {err}"))?;
+            ensure(e.bad().get("0.2.0").is_none(), &format!("{i}번째: bad-versions"))?;
+        }
+        let (code, err) = e.check_pes_up().await?;
+        ensure(code == 1 && err.contains("not_ready") && err.contains("rollback ok"), &format!("4번째: 되돌리지 않음 {code} {err}"))?;
+        ensure(e.bad()["0.2.0"]["reason"] == "not_ready", "bad-versions not_ready 아님")?;
+        ensure(running_version(&e.layout()).await.as_deref() == Some("rust-0.1.0"), "옛 판이 돌지 않음")?;
+        Ok(())
+    }
+
     type TestFn = for<'a> fn(&'a Keys) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>>;
 
     macro_rules! tests {
@@ -921,7 +978,7 @@ mod t {
         let all = tests![
             u01_normal, u02_bad_sig, u03_key_and_comment, u04_hash_size_net, u05_not_newer, u06_platform_schema,
             u07_busy_then_apply, u08_broken_new, u08b_live, u09_newer_after_bad, u10_crash_midway, u11_lock,
-            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u15_production_trust, u16_no_secrets, repo_no_secret_key,
+            u13_updater_self, u14_needs_reinstall, u17_rollback_under_keepalive, release_check_script, u18_preswap_failure, u19_prev_mismatch, u20_bridge_was_off, u21_bin_missing_after_crash, u22_old_was_not_ready, u23_latest_resolved_once, u24_pes_down_at_swap, u25_offline_wait_is_bounded, u15_production_trust, u16_no_secrets, repo_no_secret_key,
         ];
         let (mut pass, mut fail) = (0, 0);
         for (name, f) in all {

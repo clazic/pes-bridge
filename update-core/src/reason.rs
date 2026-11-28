@@ -34,6 +34,10 @@ pub enum Reason {
     NoTrustKeys,
     /// 서명은 맞는데 목록 채널이 이 업데이터가 받는 채널(stable)이 아님
     ChannelMismatch,
+    /// 새 판이 준비되지 못했는데 PES 에 닿지 않음(업데이터도 닿지 않거나 새 판이 「PES 에 닿지 않음」을 알림) — 판 탓이 아니라 기다린다
+    PesUnreachable,
+    /// 새 판이 준비되지 못했는데 PES 가 이 컴퓨터를 막음 — 판 탓이 아니라 기다린다
+    ComputerBlocked,
 }
 
 impl Reason {
@@ -67,6 +71,8 @@ impl Reason {
             Reason::BadManifest => "bad_manifest",
             Reason::NoTrustKeys => "no_trust_keys",
             Reason::ChannelMismatch => "channel_mismatch",
+            Reason::PesUnreachable => "pes_unreachable",
+            Reason::ComputerBlocked => "computer_blocked",
         }
     }
 }

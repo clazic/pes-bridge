@@ -1,6 +1,6 @@
 //! 업데이트 한 번(설계 5-1): 잠금 → 끝나지 않은 단계 정리 → 목록 · 서명 확인 → 받기 · 확인 → 미리 띄우기 → drain → 교체 → 건강 확인 → 성공 · 되돌리기.
 use crate::service::Service;
-use pes_update_core::control::{self, Client, DrainResult};
+use pes_update_core::control::{self, Client, DrainResult, RunState};
 use pes_update_core::fetch::{Fetcher, Got, MANIFEST_MAX, SIG_MAX};
 use pes_update_core::fsops::{copy_atomic, rename_retry, sha256_bytes, sha256_file, write_atomic};
 use pes_update_core::layout::Layout;
@@ -404,6 +404,7 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
     r.st.prev_ready = prev_ready;
     r.st.waiting_since = None;
     r.st.waiting_noted = false;
+    r.st.health_waits = 0;
     r.set_phase(Phase::Swapped);
     if let Err(SwapErr { pre, fail }) = replace_bridge(r, &to, cl.as_ref(), old_pid).await {
         r.step("swap", "fail", Some(fail.reason), &fail.detail);
@@ -541,7 +542,17 @@ fn installed_while_off(r: &mut Run<'_>, msha: &str) -> Outcome {
 async fn finish(r: &mut Run<'_>, msha: &str) -> Outcome {
     let to = r.st.to.as_deref().unwrap_or_default().to_string();
     match health_check(r, &to, r.st.old_pid, r.st.prev_live, r.st.prev_ready).await {
+        Err(Hold::Wait(reason, d)) => {
+            // 판 탓이 아니다 — bad 로 적지 않고 되돌리지도 않는다. 새 판은 그대로 두고 다음 실행(정리 단계)이 마저 확인한다
+            r.st.health_waits = r.st.health_waits.saturating_add(1);
+            r.st.reason = Some(reason.code().into());
+            r.st.detail = Some(d.to_string());
+            r.set_phase(Phase::HealthWait);
+            r.step("health", "wait", Some(reason), &d);
+            Outcome::wait(reason, d)
+        }
         Ok(note) => {
+            r.st.health_waits = 0;
             let cfg = r.cfg;
     let l = &cfg.layout;
             let _ = std::fs::remove_dir_all(l.staging());
@@ -552,21 +563,38 @@ async fn finish(r: &mut Run<'_>, msha: &str) -> Outcome {
             r.step("health", "ok", None, &format!("새 판 {to} 준비 · 안정 확인{note}"));
             Outcome::ok(format!("{to} 설치{note}"))
         }
-        Err(f) => {
+        Err(Hold::Fail(f)) => {
+            r.st.health_waits = 0;
             r.step("health", "fail", Some(f.reason), &f.detail);
             rollback(r, f, msha).await
         }
     }
 }
 
+/// 건강 확인이 성공하지 못한 까닭 — Wait: 판 탓이 아님(PES 가 끊김 등, 다시 기다림) · Fail: 판 탓(되돌림 · bad)
+enum Hold {
+    Wait(Reason, String),
+    Fail(Fail),
+}
+
+impl From<Fail> for Hold {
+    fn from(f: Fail) -> Self {
+        Hold::Fail(f)
+    }
+}
+
+/// 업데이터가 PES 에 닿는데 새 판만 「PES 에 닿지 않음」이라고 할 때 미뤄 주는 횟수(30분마다 돌면 약 1시간 반)
+const OFFLINE_WAITS: u32 = 3;
+
 /// 준비(ready 안에 새 pid · 판 · ready) → 안정(stable 동안 같은 pid 로 ready) → 연결(전에 붙어 있었으면 새 판도).
 /// 교체 전 판도 준비됨이 아니었으면(prev_ready=false — PES 가 컴퓨터를 막음 등) 준비됨 대신 「새 pid · 판이 맞고 살아 있음」만 본다.
-async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bool, prev_ready: bool) -> Result<String, Fail> {
+async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bool, prev_ready: bool) -> Result<String, Hold> {
     let cfg = r.cfg;
     let l = &cfg.layout;
     let want = version::parse(to);
     let ready_until = Instant::now() + r.cfg.ready;
     let mut seen_new = false;
+    let mut last = RunState::Starting;
     let pid = loop {
         if let Some(c) = client(l)
             && Some(c.info.pid) != old_pid
@@ -574,20 +602,27 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
             && h.pid == c.info.pid
         {
             seen_new = true;
+            last = h.run_state();
             if version::parse(&h.version) != want {
-                return Err(Fail::new(Reason::WrongVersion, format!("새 프로세스의 판이 「{}」 — {to} 가 아니에요", h.version)));
+                return Err(Fail::new(Reason::WrongVersion, format!("새 프로세스의 판이 「{}」 — {to} 가 아니에요", h.version)).into());
             }
             if h.state == "ready" || !prev_ready {
                 break h.pid;
             }
         }
         if Instant::now() >= ready_until {
-            let (reason, d) = if seen_new {
-                (Reason::NotReady, "새 판이 「준비됨」을 알리지 않았어요")
-            } else {
-                (Reason::NotReady, "새 판이 제어 창구를 열지 않았어요(켜지지 않았거나 바로 죽음)")
-            };
-            return Err(Fail::new(reason, format!("{d} — {}초", r.cfg.ready.as_secs())));
+            let secs = r.cfg.ready.as_secs();
+            if !seen_new {
+                return Err(Fail::new(Reason::NotReady, format!("새 판이 제어 창구를 열지 않았어요(켜지지 않았거나 바로 죽음) — {secs}초")).into());
+            }
+            // 새 판은 켜져 판도 맞는데 준비되지 못했다. 교체 순간 PES 가 끊겼으면 판 탓이 아니다(재검수 1)
+            if !pes_reachable(&r.cfg.pes_base).await {
+                return Err(Hold::Wait(Reason::PesUnreachable, format!("새 판이 {secs}초 안에 준비되지 못했는데 PES 에 닿지 않아요 — 판 탓으로 보지 않고 다음에 다시 확인해요")));
+            }
+            if last == RunState::Offline && r.st.health_waits < OFFLINE_WAITS {
+                return Err(Hold::Wait(Reason::PesUnreachable, format!("새 판이 PES 에 닿지 않는다고 해요(상태 offline, {}/{OFFLINE_WAITS}번째) — 다음에 다시 확인해요", r.st.health_waits + 1)));
+            }
+            return Err(Fail::new(Reason::NotReady, format!("새 판이 「준비됨」을 알리지 않았어요(상태 {}) — {secs}초", last.name())).into());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
@@ -601,9 +636,9 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
         match h {
             Some(h) if h.pid == pid && (h.state == "ready" || !prev_ready) => live_seen |= h.live_connected,
             Some(h) if h.pid == pid => {
-                return Err(Fail::new(Reason::NotReady, format!("안정 확인 중 상태가 「{}」 로 바뀌었어요", h.state)));
+                return Err(Fail::new(Reason::NotReady, format!("안정 확인 중 상태가 「{}」 로 바뀌었어요", h.state)).into());
             }
-            _ => return Err(Fail::new(Reason::Crashed, "안정 확인 중 새 판이 죽었어요")),
+            _ => return Err(Fail::new(Reason::Crashed, "안정 확인 중 새 판이 죽었어요").into()),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -612,7 +647,7 @@ async fn health_check(r: &Run<'_>, to: &str, old_pid: Option<u32>, prev_live: bo
     }
     if prev_live && !live_seen {
         if pes_reachable(&r.cfg.pes_base).await {
-            return Err(Fail::new(Reason::NoLive, "교체 전에는 알림에 붙어 있었는데 새 판은 붙지 않았어요"));
+            return Err(Fail::new(Reason::NoLive, "교체 전에는 알림에 붙어 있었는데 새 판은 붙지 않았어요").into());
         }
         return Ok(" (PES 에 닿지 않아 알림 연결은 확인 못 함)".to_string());
     }

@@ -30,7 +30,7 @@ pub struct ControlInfo {
 pub struct Health {
     pub version: String,
     pub pid: u32,
-    /// starting · ready · degraded
+    /// starting · ready · degraded · offline · blocked(RunState::name)
     pub state: String,
     pub busy: usize,
     pub draining: bool,
@@ -45,15 +45,48 @@ pub enum RunState {
     Starting = 0,
     Ready = 1,
     Degraded = 2,
+    /// 아직 준비되지 않았고 PES 에 닿지 않음(컴퓨터 확인 · 알림 연결 실패)
+    Offline = 3,
+    /// 아직 준비되지 않았고 PES 가 이 컴퓨터를 막음
+    Blocked = 4,
 }
 
 impl RunState {
-    fn name(v: u8) -> &'static str {
+    fn from_u8(v: u8) -> Self {
         match v {
-            1 => "ready",
-            2 => "degraded",
-            _ => "starting",
+            1 => RunState::Ready,
+            2 => RunState::Degraded,
+            3 => RunState::Offline,
+            4 => RunState::Blocked,
+            _ => RunState::Starting,
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RunState::Ready => "ready",
+            RunState::Degraded => "degraded",
+            RunState::Offline => "offline",
+            RunState::Blocked => "blocked",
+            RunState::Starting => "starting",
+        }
+    }
+
+    /// 제어 창구 글자 → 상태(모르는 글자는 starting — 준비됨으로 치지 않는다)
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "ready" => RunState::Ready,
+            "degraded" => RunState::Degraded,
+            "offline" => RunState::Offline,
+            "blocked" => RunState::Blocked,
+            _ => RunState::Starting,
+        }
+    }
+}
+
+impl Health {
+    pub fn run_state(&self) -> RunState {
+        RunState::parse(&self.state)
     }
 }
 
@@ -110,6 +143,9 @@ impl Control {
 
     pub fn set_state(&self, s: RunState) {
         self.state.store(s as u8, Ordering::SeqCst);
+    }
+    pub fn state(&self) -> RunState {
+        RunState::from_u8(self.state.load(Ordering::SeqCst))
     }
     pub fn set_live(&self, v: bool) {
         self.live.store(v, Ordering::SeqCst);
@@ -175,7 +211,7 @@ impl Control {
         Health {
             version: self.version.to_string(),
             pid: std::process::id(),
-            state: RunState::name(self.state.load(Ordering::SeqCst)).to_string(),
+            state: self.state().name().to_string(),
             busy,
             draining,
             accounts: self.accounts.load(Ordering::SeqCst),
