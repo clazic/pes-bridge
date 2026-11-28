@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 
 /// PES 의 이유 코드(pes-web src/bridgever.ts UPDATE_REQUIRED)
 pub const UPDATE_REQUIRED: &str = "update_required";
-/// 업데이터 서비스 이름(티켓 24 설계 3-3)
+/// 업데이터 서비스 이름(티켓 24 설계 3-3) — macOS launchd 만 쓴다(Windows 는 TASK_NAME)
+#[cfg(target_os = "macos")]
 pub const LAUNCHD_LABEL: &str = "kr.seliq.pes-bridge-update";
 #[cfg(windows)]
 pub const TASK_NAME: &str = "PES Bridge Update";
@@ -286,7 +287,14 @@ async fn kickstart() -> Result<Option<String>, String> {
 
 #[cfg(windows)]
 async fn schtasks_run() -> Result<String, String> {
-    run_quiet(tokio::process::Command::new("schtasks").args(["/Run", "/TN", TASK_NAME])).await?;
+    // 시험은 가짜 schtasks 를 PES_SCHTASKS 로 준다 — 시험 빌드(debug)에서만(PES_LAUNCHCTL 과 같다). 배포 판은 늘 schtasks
+    let fake = if cfg!(debug_assertions) {
+        std::env::var_os("PES_SCHTASKS").filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let schtasks = fake.map_or_else(|| PathBuf::from("schtasks"), PathBuf::from);
+    run_quiet(tokio::process::Command::new(&schtasks).args(["/Run", "/TN", TASK_NAME])).await?;
     Ok(format!("schtasks /Run /TN \"{TASK_NAME}\""))
 }
 

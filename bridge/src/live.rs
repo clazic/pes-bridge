@@ -271,7 +271,7 @@ mod dead_key {
         let app = axum::Router::new()
             .route(
                 "/oauth/token",
-                axum::routing::post(move || {
+                axum::routing::post(move |_body: axum::body::Bytes| {
                     let n = Arc::clone(&n2);
                     async move {
                         let k = n.fetch_add(1, Ordering::SeqCst) + 1;
@@ -327,7 +327,7 @@ mod dead_key {
         let app = axum::Router::new()
             .route(
                 "/oauth/token",
-                axum::routing::post(move || {
+                axum::routing::post(move |_body: axum::body::Bytes| {
                     let n = Arc::clone(&n2);
                     async move {
                         let k = n.fetch_add(1, Ordering::SeqCst) + 1;
@@ -416,8 +416,15 @@ mod late_body {
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
                 tokio::spawn(async move {
+                    // 요청 머리글을 끝(빈 줄)까지 다 읽고 답한다 — 덜 읽은 채 닫으면 Windows 는 RST(os error 10054)로 끊는다(win-d-0001)
                     let mut buf = vec![0u8; 8192];
-                    let _ = s.read(&mut buf).await;
+                    let mut got = Vec::new();
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    }
                     let body = r#"{"error":"update_required","reason":"update_required","min":"9.0.0","message":"판이 낮아요"}"#;
                     let head = format!(
                         "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -428,6 +435,12 @@ mod late_body {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     let _ = s.write_all(body.as_bytes()).await;
                     let _ = s.flush().await;
+                    // 받는 쪽이 먼저 닫을 때까지 둔다(이쪽이 먼저 닫으면 Windows 에서 가끔 RST 가 가 받던 본문을 잃는다)
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
                 });
             }
         });

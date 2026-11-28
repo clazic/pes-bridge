@@ -875,17 +875,47 @@ mod tests {
         Ok(base)
     }
 
-    /// 중계에 날 요청 한 줄(주소를 고치지 않고 그대로) → 응답 전체 글
+    /// 중계에 날 요청 한 줄(주소를 고치지 않고 그대로) → 응답 전체 글.
+    /// 응답 끝(content-length · chunked 끝 줄)까지만 읽고 이쪽이 먼저 닫는다 — 「Connection: close」로 서버가 먼저 닫게 하면
+    /// Windows 에서 가끔(수백 번에 한 번) 서버 쪽 닫기가 RST(os error 10054)로 와 읽던 답을 잃는다(win-d-0001 진단, 중계 아닌 axum 서버도 같음)
     async fn raw_get(port: u16, token: &str, target: &str) -> anyhow::Result<String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
         let req = format!(
-            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-PES-Relay-Token: {token}\r\nConnection: close\r\n\r\n"
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-PES-Relay-Token: {token}\r\n\r\n"
         );
         s.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).await?;
+        let mut chunk = [0u8; 8192];
+        loop {
+            if response_done(&buf) {
+                break;
+            }
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        }
         Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// 받은 바이트가 HTTP 응답 하나를 다 담았는지(머리글 + content-length 만큼, 또는 chunked 의 끝 줄)
+    fn response_done(buf: &[u8]) -> bool {
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(buf.get(..end).unwrap_or_default()).to_ascii_lowercase();
+        let body = buf.get(end + 4..).unwrap_or_default();
+        if head.contains("transfer-encoding: chunked") {
+            return body.ends_with(b"0\r\n\r\n");
+        }
+        let len = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        body.len() >= len
     }
 
     #[tokio::test]

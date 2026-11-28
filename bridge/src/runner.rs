@@ -159,7 +159,7 @@ pub async fn run(job: &Job<'_>, pes: Arc<Pes>, slugs: &[String], limits: &Limits
     beat.send(true);
     let began = Instant::now();
     let mut seen = Instant::now();
-    let pid = child.id();
+    let grp = crate::proc::Group::attach(&child);
     let mut tick = tokio::time::interval(limits.tick);
     let mut killed_at: Option<Instant> = None;
     let (mut out_done, mut err_done) = (false, false);
@@ -216,10 +216,8 @@ pub async fn run(job: &Job<'_>, pes: Arc<Pes>, slugs: &[String], limits: &Limits
                     } else { None };
                     if let Some(w) = why {
                         line(&format!("{} {w} — 끝내요", job.label));
-                        match pid.map(crate::proc::kill_tree) {
-                            Some(Ok(())) => {}
-                            Some(Err(e)) => line(&format!("{} {e}", job.label)),
-                            None => line(&format!("{} 프로세스 번호를 몰라 묶음째 끝내지 못했어요", job.label)),
+                        if let Err(e) = grp.kill() {
+                            line(&format!("{} {e}", job.label));
                         }
                         if let Err(e) = child.start_kill() {
                             line(&format!("{} AI 프로세스를 끝내지 못했어요: {e}", job.label));
@@ -281,6 +279,7 @@ mod tests {
     /// 출력 없이 멈춘 AI(손자 프로세스가 출력 줄을 붙잡음)는 묶음째 끝나고, 늦어도 grace 뒤에는 빠져나온다
     #[tokio::test]
     async fn stuck_ai_is_killed_with_its_children() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::proc::testing::{alive, node, read_pid, tree_args};
         let d = tempfile::tempdir()?;
         let acc = d.path().join("a1");
         std::fs::create_dir_all(&acc)?;
@@ -293,14 +292,12 @@ mod tests {
             },
         )?);
         let pidf = d.path().join("child.pid");
-        let args = vec![
-            "-c".to_string(),
-            format!("sleep 300 & echo $! > {}; sleep 300", pidf.display()),
-        ];
+        let node = node()?;
+        let args = tree_args(&pidf);
         let job = Job {
             engine: Engine::Claude,
             kind: Kind::Round,
-            bin: Path::new("/bin/sh"),
+            bin: &node,
             args: &args,
             env: &[],
             remove: &[],
@@ -309,7 +306,7 @@ mod tests {
             label: "[시험]",
         };
         let limits = Limits {
-            idle: Duration::from_secs(1),
+            idle: Duration::from_secs(2),
             max: Duration::from_secs(60),
             chat_max: Duration::from_secs(60),
             polish_max: Duration::from_secs(60),
@@ -319,7 +316,7 @@ mod tests {
         let t = Instant::now();
         let out = run(&job, pes, &[], &limits).await;
         assert!(
-            t.elapsed() < Duration::from_secs(10),
+            t.elapsed() < Duration::from_secs(15),
             "늦게 빠져나왔어요: {:?}",
             t.elapsed()
         );
@@ -330,13 +327,9 @@ mod tests {
             "{:?}",
             out.error
         );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let pid = std::fs::read_to_string(&pidf)?.trim().to_string();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &pid])
-            .status()?
-            .success();
-        assert!(!alive, "손자 프로세스 {pid} 가 살아 있어요");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pid = read_pid(&pidf)?;
+        assert!(!alive(&node, &pid)?, "손자 프로세스 {pid} 가 살아 있어요");
         Ok(())
     }
 }

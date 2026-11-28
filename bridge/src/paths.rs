@@ -188,6 +188,7 @@ pub fn slash(p: &Path) -> String {
 mod tests {
     use super::*;
 
+    // 유닉스만: 0600 권한 비트를 본다(Windows 에는 같은 권한 비트가 없다)
     #[cfg(unix)]
     #[test]
     fn private_write_replaces_the_file_whole() -> Result<()> {

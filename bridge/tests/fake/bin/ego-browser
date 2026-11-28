@@ -1,9 +1,11 @@
-#!/bin/sh
-# 가짜 ego-browser — nodejs -e <스크립트>. 프로필 묻기에는 「PES」 프로필 번호를(FAKE_EGO_NO_PES=1 이면 없음), 페이지 열기에는 연 척한 결과를(시험용)
-case "$3" in
-  *PES_EGO_PROFILE*)
-    if [ "$FAKE_EGO_NO_PES" = "1" ]; then echo 'PES_EGO_PROFILE null'; else echo 'PES_EGO_PROFILE "prof-pes"'; fi
-    exit 0 ;;
-esac
-url=$(printf '%s' "$3" | sed -n 's/^const want = "\(.*\)";$/\1/p')
-printf 'PES_EGO_RESULT {"url":"%s","status":200,"title":"브라우저 화면","html":"<html><body><div id=app>표 화면 값 42</div></body></html>","text":"표 화면 값 42","links":[["다음","%s#2"]]}\n' "$url" "$url"
+#!/usr/bin/env node
+// 가짜 ego-browser — nodejs -e <스크립트>. 프로필 묻기에는 「PES」 프로필 번호를(FAKE_EGO_NO_PES=1 이면 없음), 페이지 열기에는 연 척한 결과를(시험용)
+// Node 로 쓴 까닭: 맥 · Windows 에서 같은 가짜를 쓴다(Windows 는 시험이 .cmd 심을 만들어 이 파일을 부른다)
+const script = process.argv[4] ?? ''
+if (script.includes('PES_EGO_PROFILE')) {
+  console.log(process.env.FAKE_EGO_NO_PES === '1' ? 'PES_EGO_PROFILE null' : 'PES_EGO_PROFILE "prof-pes"')
+  process.exit(0)
+}
+const m = script.match(/^const want = ("(?:[^"\\]|\\.)*");/)
+const url = m ? JSON.parse(m[1]) : ''
+console.log('PES_EGO_RESULT ' + JSON.stringify({ url, status: 200, title: '브라우저 화면', html: '<html><body><div id=app>표 화면 값 42</div></body></html>', text: '표 화면 값 42', links: [['다음', url + '#2']] }))

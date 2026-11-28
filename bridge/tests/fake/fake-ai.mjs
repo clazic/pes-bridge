@@ -74,8 +74,18 @@ try {
     else for (const p of work.polish) { const g = (await call(pes, 'get_polish', { slug: p.slug, max: 6 }, token)).data; for (const x of g.pieces) { await call(pes, 'submit_polish', { slug: p.slug, id: x.id, text: x.text.replace('이다', '입니다') }, token); done.push(x.id) } }
     note({ step: kind, done, has_local: !!local, only: prompt.includes('맡은 프로젝트') })
     finish(kind === 'chat' ? '채팅에 답했어요' : '다듬었어요')
-    process.exit(0)
+    // process.exit 를 부르지 않고 이벤트 루프가 비어 끝나게 한다 — Windows 의 Node 는 fetch 연결을 닫는 중에
+    // process.exit 하면 「Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), src\win\async.c」로 죽는다(win-d-0001 진단)
+  } else {
+    await round()
   }
+} catch (e) {
+  note({ step: 'error', error: String(e?.stack ?? e) })
+  if (engine === 'claude-code') out({ type: 'result', subtype: 'error', is_error: true, result: String(e) })
+  process.exitCode = 1
+}
+
+async function round() {
   const work = (await call(pes, 'pending_work', {}, token)).data
   const it = work.new[0]
   const { slug, stage } = it
@@ -109,8 +119,4 @@ try {
   if (engine === 'claude-code') out({ type: 'result', subtype: 'success', result: '시험 라운드를 마쳤어요' })
   else if (engine === 'codex') out({ type: 'item.completed', item: { type: 'agent_message', text: '시험 라운드를 마쳤어요' } })
   else out({ type: 'text', part: { text: '시험 라운드를 마쳤어요' } })
-} catch (e) {
-  note({ step: 'error', error: String(e?.stack ?? e) })
-  if (engine === 'claude-code') out({ type: 'result', subtype: 'error', is_error: true, result: String(e) })
-  process.exit(1)
 }

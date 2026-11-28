@@ -177,6 +177,7 @@ pub fn running_exe(_exe: &Path) -> Vec<u32> {
     Vec::new()
 }
 
+// 유닉스만: ps 경과 시간 읽기 · sleep 명령으로 유닉스 판 same_process 를 본다(Windows 판은 따로 구현, 설계 11-4 수동 확인)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

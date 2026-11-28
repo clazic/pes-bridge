@@ -412,9 +412,10 @@ mod tests {
         let n = Arc::new(AtomicUsize::new(0));
         // clone: Arc — 서버 작업과 시험이 같은 셈을 본다
         let n2 = Arc::clone(&n);
+        // 본문을 다 읽고 답한다 — 읽지 않은 본문을 두고 닫으면 Windows 는 연결을 RST(os error 10054)로 끊어 받는 쪽이 답을 잃는다(win-d-0001)
         let app = axum::Router::new().route(
             "/oauth/token",
-            axum::routing::post(move || {
+            axum::routing::post(move |_body: axum::body::Bytes| {
                 let n = Arc::clone(&n2);
                 async move {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

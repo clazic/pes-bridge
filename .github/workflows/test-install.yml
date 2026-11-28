@@ -1,5 +1,5 @@
 # 설치 시험 — macOS · Windows 에서 Rust 브리지를 빌드하고, 원클릭 설치를 시험 모드(PES_BRIDGE_TEST=1: 로그인 · 키 · ego lite · 자동 실행 등록 건너뜀)로 돌린다.
-# 브리지 시험(cargo test · clippy)도 함께 돈다. 릴리스 실행 파일 대신 이 빌드를 PES_BRIDGE_BIN 으로 준다.
+# 브리지 시험(cargo check · clippy · test)도 macOS · Windows 둘 다에서 돈다(릴리스는 만들지 않는다). 릴리스 실행 파일 대신 이 빌드를 PES_BRIDGE_BIN 으로 준다.
 name: test install
 on:
   push: { branches: [main] }
@@ -36,6 +36,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      # 가짜 AI · 가짜 조사 도구(bridge/tests/fake)가 Node 로 돈다 — Windows 는 시험이 .cmd 심을 만들어 부른다
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: 브리지 검사 · 시험(경고 0)
+        run: |
+          cargo check --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
       - name: 브리지 빌드
         run: cargo build --release -p pes-bridge
       - name: install.ps1 (시험)

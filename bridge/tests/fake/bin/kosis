@@ -1,10 +1,20 @@
-#!/bin/sh
-# 가짜 kosis CLI — 받은 인자와 (일부러) 이 컴퓨터의 키를 담아 정해진 JSON 을 돌려준다(시험용 — 브리지가 키를 지우는지 본다)
-# 중계 모드(PES_RELAY_URL 이 있을 때, RELAY.md): 이 컴퓨터의 키를 쓰지 않고 자리표시로 중계에 묻는다(가짜 기관 서버가 받는다)
-if [ -n "$PES_RELAY_URL" ]; then
-  if [ "${PES_RELAY_KOSIS_KEYS:-0}" = 0 ]; then echo "PES 에 KOSIS 키가 없어요. PES 「도구」에서 키를 넣으세요." >&2; exit 3; fi
-  body=$(curl -s -H "X-PES-Relay-Token: $PES_RELAY_TOKEN" "$PES_RELAY_URL/kosis/https/kosis.kr/openapi/Param/statisticsParameterData.do?method=getList&apiKey=__PES_KEY_0__&tblId=DT_TEST")
-  printf '{"relay":true,"local_env":"%s","local_key_seen":"%s","agency":%s}\n' "${KOSIS_API_KEY:+yes}" "${FAKE_KOSIS_KEY:+fake}" "$body"
-  exit 0
-fi
-printf '{"tbl":"DT_TEST","args":"%s","url":"https://kosis.kr/openapi?apiKey=%s","rows":[{"year":2024,"value":51751065}]}\n' "$*" "$FAKE_KOSIS_KEY"
+#!/usr/bin/env node
+// 가짜 kosis CLI — 받은 인자와 (일부러) 이 컴퓨터의 키를 담아 정해진 JSON 을 돌려준다(시험용 — 브리지가 키를 지우는지 본다)
+// 중계 모드(PES_RELAY_URL 이 있을 때, RELAY.md): 이 컴퓨터의 키를 쓰지 않고 자리표시로 중계에 묻는다(가짜 기관 서버가 받는다)
+// 맥 · Windows 같은 Node 가짜(예전 sh + curl 판을 옮김)
+const env = process.env
+const args = process.argv.slice(2)
+async function main() {
+  if (env.PES_RELAY_URL) {
+    if ((env.PES_RELAY_KOSIS_KEYS ?? '0') === '0') {
+      process.stderr.write('PES 에 KOSIS 키가 없어요. PES 「도구」에서 키를 넣으세요.\n')
+      process.exit(3)
+    }
+    const r = await fetch(`${env.PES_RELAY_URL}/kosis/https/kosis.kr/openapi/Param/statisticsParameterData.do?method=getList&apiKey=__PES_KEY_0__&tblId=DT_TEST`, { headers: { 'X-PES-Relay-Token': env.PES_RELAY_TOKEN ?? '' } })
+    const body = await r.text()
+    process.stdout.write(`{"relay":true,"local_env":"${env.KOSIS_API_KEY ? 'yes' : ''}","local_key_seen":"${env.FAKE_KOSIS_KEY ? 'fake' : ''}","agency":${body}}\n`)
+    return
+  }
+  process.stdout.write(`{"tbl":"DT_TEST","args":"${args.join(' ')}","url":"https://kosis.kr/openapi?apiKey=${env.FAKE_KOSIS_KEY ?? ''}","rows":[{"year":2024,"value":51751065}]}\n`)
+}
+main().catch((e) => { process.stderr.write(String(e) + '\n'); process.exit(1) })

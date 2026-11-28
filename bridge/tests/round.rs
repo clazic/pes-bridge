@@ -593,6 +593,34 @@ fn fake_dir() -> PathBuf {
         .join("fake")
 }
 
+/// 가짜 조사 도구 · 브라우저 열기(tests/fake/bin, Node 로 씀)
+const FAKE_TOOLS: [&str; 5] = ["kosis", "kordoc", "ego-browser", "open", "xdg-open"];
+
+/// Windows: 가짜(Node 스크립트)는 바로 띄울 수 없어 .cmd 심을 시험 HOME 에 만든다 —
+/// npm 으로 설치한 claude.cmd · codex.cmd 처럼 브리지가 .cmd 를 띄우는 길도 이렇게 시험된다
+#[cfg(windows)]
+fn win_shims(e: &Env, fake: &Path) -> R<(PathBuf, PathBuf)> {
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("node.exe"))
+        .find(|p| p.is_file())
+        .ok_or("시험에 node 가 필요해요(PATH 에 없음)")?;
+    let dir = e.home.path().join("fake-shims");
+    std::fs::create_dir_all(&dir)?;
+    let shim = |name: &str, script: &Path| -> R<PathBuf> {
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(
+            &p,
+            format!("@\"{}\" \"{}\" %*\r\n", node.display(), script.display()),
+        )?;
+        Ok(p)
+    };
+    for b in FAKE_TOOLS {
+        shim(b, &fake.join("bin").join(b))?;
+    }
+    let ai = shim("fake-ai", &fake.join("fake-ai.mjs"))?;
+    Ok((ai, dir))
+}
+
 #[cfg(unix)]
 fn exec_bits(p: &Path) -> R<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -630,15 +658,17 @@ fn bridge_cmd(
     extra: &[(&str, &str)],
 ) -> R<tokio::process::Command> {
     let fake = fake_dir();
-    let ai = fake.join("fake-ai.mjs");
-    let bin = fake.join("bin");
     #[cfg(unix)]
-    {
+    let (ai, bin) = {
+        let (ai, bin) = (fake.join("fake-ai.mjs"), fake.join("bin"));
         exec_bits(&ai)?;
-        for b in ["kosis", "kordoc", "ego-browser", "open", "xdg-open"] {
+        for b in FAKE_TOOLS {
             exec_bits(&bin.join(b))?;
         }
-    }
+        (ai, bin)
+    };
+    #[cfg(windows)]
+    let (ai, bin) = win_shims(e, &fake)?;
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))?;
@@ -651,7 +681,8 @@ fn bridge_cmd(
     cmd.args(args);
     // 이 컴퓨터의 진짜 업데이터 · launchctl 을 부르지 않게(시험이 정한 것만)
     cmd.env_remove("PES_UPDATE_HOME")
-        .env_remove("PES_LAUNCHCTL");
+        .env_remove("PES_LAUNCHCTL")
+        .env_remove("PES_SCHTASKS");
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -759,24 +790,42 @@ async fn full_round(engine: &str) -> R<()> {
             assert!(argv.contains(&"--restricted") && argv.contains(&"--strict-mcp-config"));
             assert!(!joined.contains("WebFetch"), "내장 웹 가져오기는 꺼야 해요");
             assert!(
-                joined.contains("\"allowedDomains\":[]"),
-                "셸 네트워크를 막는 샌드박스"
-            );
-            assert!(
                 !joined.contains("Bash(kosis"),
                 "조사 CLI 는 셸로 주지 않아요"
             );
-            assert!(joined.contains("\"autoAllowBashIfSandboxed\":false"));
-            assert!(
-                joined.contains("\"denyRead\":[")
-                    && joined.contains(".kosis")
-                    && joined.contains(".config/pes-bridge"),
-                "키 · 토큰 폴더는 셸로 못 읽게"
-            );
+            if cfg!(windows) {
+                // Windows: Claude Code 샌드박스가 없어 넣지 않는다(engine.rs — 감지 표시로 보완). 읽기 금지는 Read 규칙으로
+                assert!(
+                    !joined.contains("\"sandbox\""),
+                    "Windows 는 샌드박스 설정을 넣지 않아요"
+                );
+                assert!(
+                    joined.contains(".kosis") && joined.contains(".config/pes-bridge"),
+                    "키 · 토큰 폴더는 Read 로 못 읽게"
+                );
+            } else {
+                assert!(
+                    joined.contains("\"allowedDomains\":[]"),
+                    "셸 네트워크를 막는 샌드박스"
+                );
+                assert!(joined.contains("\"autoAllowBashIfSandboxed\":false"));
+                assert!(
+                    joined.contains("\"denyRead\":[")
+                        && joined.contains(".kosis")
+                        && joined.contains(".config/pes-bridge"),
+                    "키 · 토큰 폴더는 셸로 못 읽게"
+                );
+            }
             assert!(joined.contains("Read(//"), "Read 도구에도 읽기 금지 규칙");
         }
         "codex" => {
-            assert!(joined.contains("network={enabled=false}"));
+            if cfg!(windows) {
+                // Windows: 권한 프로필이 없어 workspace-write + 네트워크 끄기(engine.rs)
+                assert!(joined.contains("-s workspace-write"), "{joined}");
+                assert!(joined.contains("sandbox_workspace_write.network_access=false"));
+            } else {
+                assert!(joined.contains("network={enabled=false}"));
+            }
             assert!(joined.contains("web_search=\"cached\""));
             assert!(joined.contains("--disable browser_use"));
             assert!(joined.contains("mcp_servers.pes_local.tool_timeout_sec=900"));
@@ -1862,7 +1911,8 @@ async fn chat_and_polish(engine: &str) -> R<()> {
         assert_eq!(s.get("only"), Some(&json!(true)));
         assert!(
             f.beats.iter().any(|b| b.get("kind") == Some(&json!(k)) && b.get("phase") == Some(&json!("done"))),
-            "{engine} {k}: 끝 신호"
+            "{engine} {k}: 끝 신호 {:?}",
+            f.beats
         );
         let run = log
             .iter()
@@ -1881,9 +1931,14 @@ async fn chat_and_polish(engine: &str) -> R<()> {
                 );
             }
             "codex" => {
+                // Windows 는 권한 프로필이 없어 workspace-write + 네트워크 끄기(engine.rs)
+                let net = if cfg!(windows) {
+                    "sandbox_workspace_write.network_access=false"
+                } else {
+                    "network={enabled=false}"
+                };
                 assert!(
-                    argv.contains("web_search=\\\"disabled\\\"")
-                        && argv.contains("network={enabled=false}"),
+                    argv.contains("web_search=\\\"disabled\\\"") && argv.contains(net),
                     "{argv}"
                 );
                 assert!(!argv.contains("pes_local"));
@@ -2059,20 +2114,68 @@ async fn relay_round(binary: bool) -> R<()> {
 
 // ───────── 티켓 23 고침: 브리지 판이 낮다(update_required) ─────────
 
-/// 가짜 업데이터(설치 배치 bin/pes-bridge-update) — 부른 인자를 한 줄씩 적는다. 돌려주는 값: (PES_UPDATE_HOME, 적는 파일)
-#[cfg(unix)]
-fn fake_updater(e: &Env) -> R<(PathBuf, PathBuf)> {
+/// 가짜 업데이터(설치 배치 bin/pes-bridge-update)와 브리지가 업데이터를 깨우는 길을 적는 파일.
+/// 유닉스: 업데이터 실행 파일(셸 스크립트)이 부른 인자를 한 줄씩 적는다 — 「check --now」.
+/// Windows: 브리지는 작업 스케줄러로 깨운다 — 진짜 schtasks 대신 가짜(PES_SCHTASKS, .cmd)가 인자를 적는다. 업데이터 실행 파일은 있기만 하면 된다
+struct FakeUpd {
+    /// PES_UPDATE_HOME
+    root: PathBuf,
+    /// 깨운 기록(한 줄에 한 번)
+    calls: PathBuf,
+    /// 브리지에 줄 환경 변수
+    env: Vec<(String, String)>,
+    /// 깨운 기록 한 줄의 꼴
+    want: String,
+}
+
+impl FakeUpd {
+    fn env(&self) -> Vec<(&str, &str)> {
+        self.env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+}
+
+fn fake_updater(e: &Env) -> R<FakeUpd> {
     let root = e.home.path().join("upd");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
     let calls = e.home.path().join("updater-calls.txt");
-    let exe = bin.join("pes-bridge-update");
-    std::fs::write(
-        &exe,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
-    )?;
-    exec_bits(&exe)?;
-    Ok((root, calls))
+    let home = (
+        "PES_UPDATE_HOME".to_string(),
+        root.to_string_lossy().into_owned(),
+    );
+    #[cfg(unix)]
+    let (want, env) = {
+        let exe = bin.join("pes-bridge-update");
+        std::fs::write(
+            &exe,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+        )?;
+        exec_bits(&exe)?;
+        ("check --now".to_string(), vec![home])
+    };
+    #[cfg(windows)]
+    let (want, env) = {
+        std::fs::write(bin.join("pes-bridge-update.exe"), "")?;
+        let st = e.home.path().join("fake-schtasks.cmd");
+        std::fs::write(&st, format!("@echo %*>> \"{}\"\r\n", calls.display()))?;
+        let fake = (
+            "PES_SCHTASKS".to_string(),
+            st.to_string_lossy().into_owned(),
+        );
+        (
+            "/Run /TN \"PES Bridge Update\"".to_string(),
+            vec![home, fake],
+        )
+    };
+    Ok(FakeUpd {
+        root,
+        calls,
+        env,
+        want,
+    })
 }
 
 fn lines_of(p: &Path) -> Vec<String> {
@@ -2094,18 +2197,19 @@ async fn wait_lines(p: &Path, n: usize, secs: u64) -> bool {
     false
 }
 
-/// 업데이터 run 폴더의 「지금 확인」 표시: 빈 파일 · 0600(브리지가 쓰고 업데이터가 읽고 지운다)
-#[cfg(unix)]
+/// 업데이터 run 폴더의 「지금 확인」 표시: 빈 파일 · 0600(브리지가 쓰고 업데이터가 읽고 지운다. Windows 는 권한 비트가 없어 빈 파일만 본다)
 fn assert_check_now(p: &Path) -> R<()> {
-    use std::os::unix::fs::PermissionsExt;
     let m = std::fs::metadata(p).map_err(|e| format!("{} 이 없어요: {e}", p.display()))?;
     assert_eq!(m.len(), 0, "빈 파일이에요");
-    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    }
     Ok(())
 }
 
 /// 컴퓨터 확인(/mcp/computer)에서 판이 낮다 → 안내를 로그 · 작업 로그에 남기고 업데이터에 check --now 를 한 번 부탁, 알림에는 붙지 않는다
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn update_required_at_computer_asks_updater() -> R<()> {
     let e = fake_pes_with("claude-code", |f| {
@@ -2113,19 +2217,19 @@ async fn update_required_at_computer_asks_updater() -> R<()> {
         f.min_at = "computer";
     })
     .await?;
-    let (upd, calls) = fake_updater(&e)?;
+    let fu = fake_updater(&e)?;
     // 지난번 표시가 남아 있다(남이 읽을 수 있는 권한) — 덮어써야 한다
-    let check_now = upd.join("run").join("check-now");
-    std::fs::create_dir_all(upd.join("run"))?;
+    let check_now = fu.root.join("run").join("check-now");
+    std::fs::create_dir_all(fu.root.join("run"))?;
     std::fs::write(&check_now, "old")?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&check_now, std::fs::Permissions::from_mode(0o644))?;
     }
     let out = e.home.path().join("bridge-out.log");
-    let upd = upd.to_string_lossy().into_owned();
-    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
-    let asked = wait_lines(&calls, 1, 30).await;
+    let mut child = spawn_bridge_logged_with(&e, &out, &fu.env())?;
+    let asked = wait_lines(&fu.calls, 1, 30).await;
     let logged = wait_for(&e.st, 10, |f| has_log(f, "bridge_update_required")).await;
     // 「지금 확인」 표시(업데이터가 흩기 없이 바로 확인하고 지운다 — ticket-24) — 빈 파일, 0600
     assert_check_now(&check_now)?;
@@ -2134,7 +2238,7 @@ async fn update_required_at_computer_asks_updater() -> R<()> {
     let tries = lock(&e.st).live_tries;
     let _ = child.kill().await;
     assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
-    assert_eq!(lines_of(&calls), vec!["check --now".to_string()]);
+    assert_eq!(lines_of(&fu.calls), vec![fu.want.clone()]);
     assert!(log.contains(MIN_MSG), "PES 의 안내를 로그에 남겨요: {log}");
     assert!(logged, "PES 작업 로그(bridge_update_required)에도 남겨요");
     assert_eq!(tries, 0, "판이 낮으면 알림에 붙지 않아요");
@@ -2142,15 +2246,13 @@ async fn update_required_at_computer_asks_updater() -> R<()> {
 }
 
 /// pending_work 가 판이 낮다(빈 목록 + 안내) → 라운드 · 채팅 · 다듬기 갈래가 모두 봐도 업데이터에는 한 번만 부탁하고, AI 는 띄우지 않는다
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn update_required_in_pending_work_asks_once() -> R<()> {
     let e = fake_pes_with("claude-code", |f| f.min_at = "pending").await?;
-    let (upd, calls) = fake_updater(&e)?;
+    let fu = fake_updater(&e)?;
     let out = e.home.path().join("bridge-out.log");
-    let upd = upd.to_string_lossy().into_owned();
-    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
-    let asked = wait_lines(&calls, 1, 30).await;
+    let mut child = spawn_bridge_logged_with(&e, &out, &fu.env())?;
+    let asked = wait_lines(&fu.calls, 1, 30).await;
     // 알림(붙음 · 일 생김)마다 갈래 셋이 pending_work 를 본다 — 그동안 더 부르지 않는지 본다
     let seen = wait_for(&e.st, 15, |f| {
         f.paths
@@ -2178,8 +2280,8 @@ async fn update_required_in_pending_work_asks_once() -> R<()> {
     assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
     assert!(seen, "갈래 셋이 pending_work 를 봐요");
     assert_eq!(
-        lines_of(&calls),
-        vec!["check --now".to_string()],
+        lines_of(&fu.calls),
+        vec![fu.want.clone()],
         "같은 까닭으로는 한 번만 부탁해요"
     );
     assert_eq!(
@@ -2194,7 +2296,6 @@ async fn update_required_in_pending_work_asks_once() -> R<()> {
 }
 
 /// 알림(/mcp/live)이 403 + update_required → 업데이터에 부탁하고, 곧바로 다시 붙으려 두드리지 않는다(10분 뒤)
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn update_required_at_live_asks_updater_and_backs_off() -> R<()> {
     let e = fake_pes_with("claude-code", |f| {
@@ -2202,23 +2303,23 @@ async fn update_required_at_live_asks_updater_and_backs_off() -> R<()> {
         f.min_at = "live";
     })
     .await?;
-    let (upd, calls) = fake_updater(&e)?;
+    let fu = fake_updater(&e)?;
     let out = e.home.path().join("bridge-out.log");
-    let upd = upd.to_string_lossy().into_owned();
-    let mut child = spawn_bridge_logged_with(&e, &out, &[("PES_UPDATE_HOME", &upd)])?;
-    let asked = wait_lines(&calls, 1, 30).await;
+    let mut child = spawn_bridge_logged_with(&e, &out, &fu.env())?;
+    let asked = wait_lines(&fu.calls, 1, 30).await;
     // 예전에는 1 · 2 · 4초 뒤 다시 붙으려 했다
     tokio::time::sleep(Duration::from_secs(8)).await;
     let log = std::fs::read_to_string(&out).unwrap_or_default();
     let tries = lock(&e.st).live_tries;
     let _ = child.kill().await;
     assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
-    assert_eq!(lines_of(&calls), vec!["check --now".to_string()]);
+    assert_eq!(lines_of(&fu.calls), vec![fu.want.clone()]);
     assert!(log.contains(MIN_MSG), "PES 의 안내를 로그에 남겨요: {log}");
     assert_eq!(tries, 1, "판이 낮으면 10분 뒤에 다시 붙어요: {log}");
     Ok(())
 }
 
+/// (macOS 만: launchd 깨우기 길 — Windows 는 위 시험들이 가짜 schtasks 로 본다)
 /// macOS: 업데이터 서비스(launchd plist)가 있으면 launchctl kickstart 로 깨운다 — 업데이터를 브리지 자식으로 띄우지 않는다(가짜 launchctl)
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
@@ -2228,7 +2329,7 @@ async fn update_required_kicks_launchd_updater() -> R<()> {
         f.min_at = "computer";
     })
     .await?;
-    let (upd, calls) = fake_updater(&e)?;
+    let fu = fake_updater(&e)?;
     let agents = e.home.path().join("Library/LaunchAgents");
     std::fs::create_dir_all(&agents)?;
     std::fs::write(agents.join("kr.seliq.pes-bridge-update.plist"), "<plist/>")?;
@@ -2240,15 +2341,12 @@ async fn update_required_kicks_launchd_updater() -> R<()> {
     )?;
     exec_bits(&launchctl)?;
     let out = e.home.path().join("bridge-out.log");
-    let upd = upd.to_string_lossy().into_owned();
     let lc = launchctl.to_string_lossy().into_owned();
-    let mut child = spawn_bridge_logged_with(
-        &e,
-        &out,
-        &[("PES_UPDATE_HOME", &upd), ("PES_LAUNCHCTL", &lc)],
-    )?;
+    let mut env = fu.env();
+    env.push(("PES_LAUNCHCTL", &lc));
+    let mut child = spawn_bridge_logged_with(&e, &out, &env)?;
     let kicked = wait_lines(&kicks, 1, 30).await;
-    assert_check_now(&Path::new(&upd).join("run").join("check-now"))?;
+    assert_check_now(&fu.root.join("run").join("check-now"))?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let log = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = child.kill().await;
@@ -2263,14 +2361,13 @@ async fn update_required_kicks_launchd_updater() -> R<()> {
         vec![format!("kickstart gui/{uid}/kr.seliq.pes-bridge-update")]
     );
     assert!(
-        lines_of(&calls).is_empty(),
+        lines_of(&fu.calls).is_empty(),
         "서비스가 있으면 실행 파일을 직접 띄우지 않아요"
     );
     Ok(())
 }
 
 /// 업데이터가 없으면(ticket-23 설치) 안내만 남기고 아무것도 띄우지 않는다
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn update_required_without_updater_only_logs() -> R<()> {
     let e = fake_pes_with("claude-code", |f| {

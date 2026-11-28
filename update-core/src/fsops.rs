@@ -137,6 +137,7 @@ pub fn sha256_bytes(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 
+// 유닉스만: 권한 비트(0600)를 보는 시험 — Windows 에는 같은 권한 비트가 없다
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

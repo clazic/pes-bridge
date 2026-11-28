@@ -9,7 +9,7 @@ use crate::html;
 use crate::log::{Event, line};
 use crate::paths::{child_path, which};
 use crate::pes::Pes;
-use crate::proc::{kill_tree, own_group};
+use crate::proc::{Group, own_group};
 use crate::time::now_iso;
 use axum::Router;
 use axum::body::Bytes;
@@ -376,10 +376,8 @@ impl Capped {
     }
 }
 
-fn kill_logged(pid: Option<u32>, what: &str) {
-    if let Some(p) = pid
-        && let Err(e) = kill_tree(p)
-    {
+fn kill_logged(grp: &Group, what: &str) {
+    if let Err(e) = grp.kill() {
         line(&format!("{what}: {e}"));
     }
 }
@@ -417,13 +415,13 @@ async fn run_capped(
             };
         }
     };
-    let pid = child.id();
+    let grp = Group::attach(&child);
     let (so, se) = (child.stdout.take(), child.stderr.take());
     let all = async {
         let ((out, over, e1), (err, _, e2)) =
             tokio::join!(read_cap(so, RAW_MAX), read_cap(se, 1 << 20));
         if over {
-            kill_logged(pid, "출력이 너무 큰 명령을 끝내지 못했어요");
+            kill_logged(&grp, "출력이 너무 큰 명령을 끝내지 못했어요");
         }
         let code = child.wait().await.ok().and_then(|s| s.code());
         Capped {
@@ -438,7 +436,7 @@ async fn run_capped(
     match tokio::time::timeout(Duration::from_secs(secs), all).await {
         Ok(c) => c,
         Err(_) => {
-            kill_logged(pid, "멈춘 명령을 끝내지 못했어요");
+            kill_logged(&grp, "멈춘 명령을 끝내지 못했어요");
             Capped {
                 timed_out: true,
                 ..Capped::default()
@@ -1298,9 +1296,19 @@ struct Ctx<'a> {
 }
 
 /// ego-browser 스크립트 — 브리지가 만든다(AI 가 준 JavaScript 는 돌리지 않는다). 「PES」 프로필로만 열고, 응답 코드를 받아 적고, 탭을 닫는다
+/// ego-browser 에 넘길 스크립트 — 한 줄로(줄바꿈 없이) 만든다. Windows 에서 ego-browser 가 .cmd(npm 심)이면
+/// 줄바꿈이 든 인자는 넘길 수 없다(Rust 가 「batch file arguments are invalid」로 거절, cmd 도 줄에서 자른다 — win-d-0001 진단)
 fn ego_script(url: &str, profile: &str) -> String {
     let u = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
     let p = serde_json::to_string(profile).unwrap_or_else(|_| "\"\"".to_string());
+    ego_lines(&u, &p)
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ego_lines(u: &str, p: &str) -> String {
     format!(
         r#"const want = {u};
 const task = await taskSpace("PES 외부 AI", {{ profileId: {p} }});
@@ -1431,6 +1439,14 @@ mod tests {
     }
 
     #[test]
+    fn ego_script_is_one_line() {
+        let s = ego_script("https://example.com/a?b=1%202", "prof-1");
+        assert!(!s.contains('\n') && !s.contains('\r'), "{s}");
+        assert!(s.starts_with("const want = \"https://example.com/a?b=1%202\"; const task"));
+        assert!(s.contains("PES_EGO_RESULT"));
+    }
+
+    #[test]
     fn names_are_safe() {
         assert_eq!(safe_name("ev_x-../../etc/passwd"), "ev_x-.._.._etc_passwd");
         assert_eq!(safe_name(""), "file");
@@ -1454,29 +1470,18 @@ mod tests {
         assert!(ok.failure("kosis").is_none());
     }
 
+    /// 손자 프로세스가 출력 줄을 붙잡고 오래 잔다 — 시간이 넘으면 묶음째 끝나야 한다
     #[tokio::test]
     async fn cli_timeout_kills_the_whole_group() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::proc::testing::{alive, node, read_pid, tree_args};
         let d = tempfile::tempdir()?;
         let pidf = d.path().join("child.pid");
-        // 손자 프로세스가 출력 줄을 붙잡고 오래 잔다 — 시간이 넘으면 묶음째 끝나야 한다
-        let script = format!("sleep 300 & echo $! > {}; wait", pidf.display());
-        let c = run_capped(
-            Path::new("/bin/sh"),
-            &["-c".to_string(), script],
-            d.path(),
-            &[],
-            &[],
-            1,
-        )
-        .await;
-        assert!(c.timed_out);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let pid = std::fs::read_to_string(&pidf)?.trim().to_string();
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &pid])
-            .status()?
-            .success();
-        assert!(!alive, "손자 프로세스 {pid} 가 살아 있어요");
+        let node = node()?;
+        let c = run_capped(&node, &tree_args(&pidf), d.path(), &[], &[], 3).await;
+        assert!(c.timed_out, "시간 초과로 끝나야 해요: {:?}", c.spawn_err);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pid = read_pid(&pidf)?;
+        assert!(!alive(&node, &pid)?, "손자 프로세스 {pid} 가 살아 있어요");
         Ok(())
     }
 }

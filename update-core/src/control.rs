@@ -483,6 +483,7 @@ mod tests {
     }
 
     /// (재검수 6) control.json 을 지우지 못하면 Err 로 알린다(브리지가 로그에 적는다)
+    /// 유닉스만: 폴더 권한(chmod)으로 지우기를 막아 본다 — Windows 는 같은 방법이 없다
     #[cfg(unix)]
     #[tokio::test]
     async fn remove_info_reports_failure() -> anyhow::Result<()> {
