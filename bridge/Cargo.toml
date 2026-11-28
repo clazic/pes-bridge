@@ -17,6 +17,7 @@ base64 = "0.22"
 encoding_rs = "0.8"
 futures-util = "0.3"
 hex = "0.4"
+pes-update-core = { path = "../update-core" }
 p256 = { version = "0.13", features = ["ecdsa", "jwk"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

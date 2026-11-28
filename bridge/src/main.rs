@@ -2,7 +2,8 @@
 //! 조사(조사 CLI · 원문 열기 · ego-browser)는 pes_local MCP 도구로 PC 에서 하고 원본을 PES 근거 기록으로 올린다.
 //! 여러 계정 · 키 중계 · 채팅 · 다듬기 · 설치는 티켓 23, 업데이터는 티켓 24.
 //!
-//! 실행: pes-bridge [--account aN] [--once]   · pes-bridge --version · pes-bridge --check
+//! 실행: pes-bridge [--account aN] [--once]   · pes-bridge --version · pes-bridge --check · pes-bridge --self-test
+//! 업데이터(pes-bridge-update, 티켓 24)와는 로컬 제어 창구(update-core control: health · drain · exit)로 말한다.
 mod account;
 mod cli;
 mod device;
@@ -86,6 +87,14 @@ async fn real_main() -> Result<ExitCode> {
     if flag("--check") {
         return Ok(check().await);
     }
+    if flag("--self-test") {
+        // 업데이터가 새 판을 미리 띄워 볼 때 — 설정 폴더 · 설치 폴더만 읽는다(네트워크 없음)
+        paths::Paths::new()?;
+        pes_update_core::layout::Layout::from_env()
+            .ok_or_else(|| anyhow::anyhow!("설치 폴더를 찾지 못했어요"))?;
+        println!("ok {}", pes::VERSION);
+        return Ok(ExitCode::SUCCESS);
+    }
     let base = std::env::var("PES_BASE").unwrap_or_else(|_| "https://pes.seliq.kr".to_string());
     let paths = paths::Paths::new()?;
     let acc = account::pick(&paths, arg("--account").as_deref())?;
@@ -104,6 +113,21 @@ async fn real_main() -> Result<ExitCode> {
     )
     .await
     .context("pes_local 서버를 열지 못했어요")?;
+    let once = flag("--once");
+    // 로컬 제어 창구(업데이터가 쉬는지 묻고 끝내라고 한다). 못 열면 알리고 일은 계속한다 — 업데이터는 교체하지 않는다.
+    let ctrl = pes_update_core::control::Control::new(pes::VERSION);
+    if !once {
+        match pes_update_core::layout::Layout::from_env() {
+            Some(l) => {
+                if let Err(e) = pes_update_core::control::serve(&ctrl, &l).await {
+                    line(&format!("제어 창구를 열지 못했어요 — {e:#} (업데이트는 이 판으로 미뤄져요)"));
+                }
+            }
+            None => line("설치 폴더를 찾지 못해 제어 창구를 열지 않았어요"),
+        }
+        ctrl.set_accounts(1);
+        ctrl.set_state(pes_update_core::control::RunState::Ready);
+    }
     let machine = device::machine_id(&paths.conf).await;
     let engines: Vec<&str> = [
         engine::Engine::Claude,
@@ -124,7 +148,6 @@ async fn real_main() -> Result<ExitCode> {
     };
 
     // 이 컴퓨터로 PES 를 써도 되나 — --once 도 이 확인을 거친다. 안 되면 10분마다 다시 묻는다(--once 는 끝낸다)
-    let once = flag("--once");
     loop {
         match b.pes.computer(&info).await {
             Ok((true, _, _)) => break,
@@ -136,7 +159,14 @@ async fn real_main() -> Result<ExitCode> {
         if once {
             return Ok(ExitCode::from(2));
         }
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        // 기다리는 동안에도 업데이터가 끝내라고 하면 끝낸다(새 판이 다시 묻는다)
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(600)) => {}
+            () = ctrl.exit_requested() => {
+                line("업데이터가 끝내라고 해서 끝내요(새 판으로 바꾸는 중)");
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
     }
     if once {
         // 알림 없이 한 번만 밀린 일을 보고 끝낸다(시험 · 손으로 돌릴 때)
@@ -153,9 +183,31 @@ async fn real_main() -> Result<ExitCode> {
     let pes2 = Arc::clone(&b.pes);
     tokio::spawn(async move { live::run(&pes2, &machine, tx).await });
     // 라운드는 한 번에 하나 — 알림이 몰리면 2초 모아 한 번 확인한다. 실패해도 다음 알림을 받는다
-    while let Some(why) = rx.recv().await {
+    // drain 중이면 일을 시작하지 않고 미뤄 둔다(풀리면 5초 안에 확인, 새 판으로 바뀌면 새 판이 붙을 때 밀린 일을 본다)
+    let mut missed: Option<String> = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        let why = tokio::select! {
+            m = rx.recv() => match m {
+                Some(w) => w,
+                None => break,
+            },
+            () = ctrl.exit_requested() => {
+                line("업데이터가 끝내라고 해서 끝내요(새 판으로 바꾸는 중)");
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ = tick.tick() => match missed.take() {
+                Some(w) => w,
+                None => continue,
+            },
+        };
         tokio::time::sleep(Duration::from_secs(2)).await;
         while rx.try_recv().is_ok() {}
+        let Some(_busy) = ctrl.work() else {
+            line("업데이트 대기(drain) 중 — 일 확인을 미뤄요");
+            missed = Some(why);
+            continue;
+        };
         if let Err(e) = round::handle(&b, &why).await {
             line(&format!(
                 "[{}] 라운드 일 확인 오류 — {e:#}",
