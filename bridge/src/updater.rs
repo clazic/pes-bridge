@@ -247,6 +247,8 @@ async fn ask() -> Result<String, String> {
 
 async fn run_quiet(cmd: &mut tokio::process::Command) -> Result<(), String> {
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::device::CREATE_NO_WINDOW);
     let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
         .await
         .map_err(|_| "15초 안에 끝나지 않았어요".to_string())?
@@ -284,10 +286,13 @@ async fn kickstart() -> Result<Option<String>, String> {
     if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("사용자 번호가 이상해요({uid})"));
     }
-    // 시험은 가짜 launchctl 을 PES_LAUNCHCTL 로 준다
-    let launchctl = std::env::var_os("PES_LAUNCHCTL")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from("/bin/launchctl"), PathBuf::from);
+    // 시험은 가짜 launchctl 을 PES_LAUNCHCTL 로 준다 — 시험 빌드(debug)에서만. 배포 판은 늘 /bin/launchctl
+    let fake = if cfg!(debug_assertions) {
+        std::env::var_os("PES_LAUNCHCTL").filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let launchctl = fake.map_or_else(|| PathBuf::from("/bin/launchctl"), PathBuf::from);
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
     mark_before_wake();
     run_quiet(tokio::process::Command::new(&launchctl).args(["kickstart", &target])).await?;
@@ -313,7 +318,14 @@ fn spawn_check(exe: &std::path::Path) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("업데이터를 띄우지 못했어요: {e}"))?;
     tokio::spawn(async move {
-        let _ = child.wait().await;
+        // 거두기(좀비가 남지 않게). 업데이터가 실패로 끝났으면 이 컴퓨터 로그에 남긴다 — 업데이터는 자기 로그에 까닭을 적는다
+        match child.wait().await {
+            Ok(st) if st.success() => {}
+            Ok(st) => line(&format!(
+                "업데이터 check --now 가 실패로 끝났어요({st}) — 업데이터 로그를 보세요"
+            )),
+            Err(e) => line(&format!("업데이터 check --now 를 기다리지 못했어요: {e}")),
+        }
     });
     Ok(format!("{} check --now", exe.display()))
 }

@@ -61,8 +61,19 @@ impl DeviceKey {
     }
 }
 
+/// Windows 에서 콘솔 창을 띄우지 않는 프로세스 만들기 표시(CREATE_NO_WINDOW)
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 async fn run1(cmd: &str, args: &[&str]) -> String {
-    let fut = tokio::process::Command::new(cmd).args(args).output();
+    let mut c = tokio::process::Command::new(cmd);
+    c.args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // 상시 실행(작업 스케줄러)에서 reg · wmic · powershell 을 부를 때마다 검은 창이 번쩍이지 않게
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
+    let fut = c.output();
     match tokio::time::timeout(std::time::Duration::from_secs(5), fut).await {
         Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => String::new(),

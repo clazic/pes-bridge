@@ -135,13 +135,37 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        rename_retry(&tmp, path)
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// 이름 바꾸기 — Windows 에서는 다른 프로세스(백신 · 색인 · 그 파일을 읽는 중인 업데이터)가 잠깐 파일을 쥐면 실패한다.
+/// 다섯 번(0.05 · 0.1 · 0.2 · 0.4초 간격) 해 보고, 끝내 안 되면 눈에 띄게 로그를 남기고 오류를 돌려준다(성공으로 치지 않는다)
+fn rename_retry(from: &Path, to: &Path) -> Result<()> {
+    let mut wait = std::time::Duration::from_millis(50);
+    let mut last = None;
+    for n in 1..=5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if n < 5 {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                last = Some(e);
+            }
+        }
+    }
+    let e = last.map_or_else(|| "까닭 모름".to_string(), |e| e.to_string());
+    crate::log::line(&format!(
+        "!!! 중요: {} 를 저장하지 못했어요(이름 바꾸기 5번 실패: {e}). 다른 프로그램이 그 파일을 쥐고 있는지 보세요 !!!",
+        to.display()
+    ));
+    Err(anyhow!("{} 를 저장하지 못했어요: {e}", to.display()))
 }
 
 /// 프롬프트 · 설정에 넣는 경로 글(/ 로)
@@ -177,6 +201,21 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left.len(), 2, "임시 파일이 남지 않아요: {left:?}");
+        Ok(())
+    }
+
+    /// 이름 바꾸기가 끝내 안 되면(자리에 폴더가 있음) 오류 — 임시 파일은 남기지 않는다
+    #[test]
+    fn private_write_fails_cleanly_when_rename_keeps_failing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let f = d.path().join("token.json");
+        std::fs::create_dir_all(f.join("busy"))?;
+        assert!(write_private(&f, b"new").is_err());
+        let left: Vec<_> = std::fs::read_dir(d.path())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "임시 파일이 남지 않아요: {left:?}");
         Ok(())
     }
 }

@@ -260,9 +260,11 @@ async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
         Arc::clone(&sh.busy),
     ));
     set.spawn(polish_lane(Arc::clone(&b), prx, Arc::clone(&sh.busy)));
+    // clone: Arc — 알림 작업이 일꾼과 같은 PES 연결을 함께 쓴다(작업이 'static 이라 빌릴 수 없다)
     let pes = Arc::clone(&b.pes);
     // clone: 기기 ID 글 — 알림 작업이 자기 몫으로 갖는다
     let machine = sh.machine.clone();
+    // clone: Arc — 알림 작업이 컴퓨터에 하나인 업데이터 부탁 간격을 함께 쓴다
     let updater = Arc::clone(&sh.updater);
     set.spawn(async move { live::run(&pes, &machine, &updater, tx).await });
     while let Some(w) = rx.recv().await {
@@ -309,6 +311,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
     live.retain(|id, l| {
         if !ids.contains(id) {
             l.handle.abort();
+            account::forget(&sh.paths.accounts.join(id));
             line(&format!("[{id}] 계정을 뺐어요"));
             return false;
         }
@@ -348,6 +351,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
                 });
                 let who = old.as_ref().map_or(id.as_str(), |(_, e)| e.as_str());
                 if twin {
+                    account::forget(&acc.dir);
                     match std::fs::remove_dir_all(&acc.dir) {
                         Ok(()) => line(&format!(
                             "[{who}] 끊긴 예전 연결({id})을 지웠어요 — 같은 계정의 새 연결을 써요"
@@ -392,6 +396,7 @@ async fn sync(sh: &Arc<Shared>, live: &mut HashMap<String, Live>, warned: &mut H
             if let Some(l) = live.remove(&dup) {
                 l.handle.abort();
             }
+            account::forget(&dacc.dir);
             if let Err(e) = std::fs::remove_dir_all(&dacc.dir) {
                 line(&format!(
                     "[{email}] 끊긴 연결({dup}) 폴더를 지우지 못했어요: {e}"

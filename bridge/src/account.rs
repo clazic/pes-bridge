@@ -21,12 +21,24 @@ struct TokenState {
     leases: AtomicUsize,
 }
 
-fn state(dir: &Path) -> Arc<TokenState> {
-    static ALL: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<TokenState>>>> = OnceLock::new();
-    let mut all = ALL
-        .get_or_init(Default::default)
+type States = std::sync::Mutex<HashMap<PathBuf, Arc<TokenState>>>;
+
+/// 계정 폴더마다의 토큰 갱신 상태(프로세스에 하나)
+fn states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<TokenState>>> {
+    static ALL: OnceLock<States> = OnceLock::new();
+    ALL.get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 계정을 뗐다(폴더를 지움) — 그 폴더의 갱신 상태도 버린다(오래 켜 둔 상시 실행에 지운 계정 항목이 쌓이지 않게).
+/// 아직 그 상태를 쥔 작업(멈추는 중인 알림 · 갈래)은 자기 Arc 로 끝까지 쓴다
+pub fn forget(dir: &Path) {
+    states().remove(dir);
+}
+
+fn state(dir: &Path) -> Arc<TokenState> {
+    let mut all = states();
     let st = all.entry(dir.to_path_buf()).or_insert_with(|| {
         Arc::new(TokenState {
             lock: tokio::sync::Mutex::new(()),
@@ -281,7 +293,9 @@ impl Account {
         st: &TokenState,
     ) -> Result<String> {
         let file = self.dir.join("token.json");
-        let raw = std::fs::read_to_string(&file)
+        // 잠금(tokio Mutex)을 쥔 채 일꾼 스레드를 막지 않게 비동기로 읽는다
+        let raw = tokio::fs::read_to_string(&file)
+            .await
             .with_context(|| format!("연결 토큰을 읽지 못했어요: {}", file.display()))?;
         let tok: Value = serde_json::from_str(&raw).context("연결 토큰 파일이 JSON 이 아니에요")?;
         let access = tok
@@ -323,8 +337,9 @@ impl Account {
     ) -> Result<String> {
         let st = state(&self.dir);
         let _g = st.lock.lock().await;
-        let raw =
-            std::fs::read_to_string(self.dir.join("token.json")).context("연결 토큰이 없어요")?;
+        let raw = tokio::fs::read_to_string(self.dir.join("token.json"))
+            .await
+            .context("연결 토큰이 없어요")?;
         let tok: Value = serde_json::from_str(&raw).context("연결 토큰 파일이 JSON 이 아니에요")?;
         let access = tok
             .get("access")
@@ -375,10 +390,13 @@ impl Account {
         let exp = now_ms() + t.get("expires_in").and_then(Value::as_i64).unwrap_or(0) * 1000;
         let next =
             json!({ "client_id": client, "access": access, "refresh": next_refresh, "exp": exp });
-        write_private(
-            &self.dir.join("token.json"),
-            serde_json::to_string_pretty(&next)?.as_bytes(),
-        )?;
+        let bytes = serde_json::to_string_pretty(&next)?.into_bytes();
+        let file = self.dir.join("token.json");
+        // 잠금을 쥔 채 막는 파일 쓰기(fsync · 이름 바꾸기 다시 시도)를 하므로 막아도 되는 스레드에서
+        tokio::task::spawn_blocking(move || write_private(&file, &bytes))
+            .await
+            .context("토큰 저장 작업이 멈췄어요")?
+            .context("새 토큰을 저장하지 못했어요 — PES 는 예전 토큰을 이미 끊었어요. 다시 붙여야 할 수 있어요")?;
         crate::log::line(&format!("[{}] 토큰을 갱신했어요", self.id));
         Ok(access.to_string())
     }
@@ -499,6 +517,18 @@ mod tests {
         );
         assert_eq!((x?, y?), ("acc-1".to_string(), "acc-1".to_string()));
         assert_eq!(n.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    /// 계정을 떼면 그 폴더의 갱신 상태 항목도 지운다(FIX-t23-t24-2 ticket-23 5)
+    #[test]
+    fn forget_drops_the_token_state() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let dir = d.path().join("a9");
+        let _ = state(&dir);
+        assert!(states().contains_key(&dir));
+        forget(&dir);
+        assert!(!states().contains_key(&dir), "지운 계정 항목이 남지 않아요");
         Ok(())
     }
 

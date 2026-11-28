@@ -34,6 +34,29 @@ pub fn route(stage: &str) -> Option<Work> {
     }
 }
 
+/// 알림 403 의 본문을 HTTP 로 다시 읽는다(웹소켓 손잡기 머리글을 같이 보내 PES 가 같은 길로 답하게) — update_required 면 그 안내
+async fn late_required(pes: &Pes, key: &str, machine: &str) -> Option<Required> {
+    let r = pes
+        .http()
+        .get(format!("{}/mcp/live", pes.base))
+        .bearer_auth(key)
+        .header("x-pes-device-id", machine)
+        .header("x-pes-account", &pes.account.id)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "cGVzLWJyaWRnZS1sYXRlLTQwMw==")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if r.status().as_u16() != 403 {
+        return None;
+    }
+    let v: Value = r.json().await.ok()?;
+    Required::from_json(&v)
+}
+
 /// 한 번 붙어 끊길 때까지. 돌려주는 값: 다음에 붙기 전 기다릴 시간
 async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
     let key = pes.key().await?;
@@ -58,14 +81,21 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>) -> Result<Duration> {
             // 판이 낮으면 PES 는 403 + {reason: update_required, min, message} 로 답한다
             if let tokio_tungstenite::tungstenite::Error::Http(r) = &e
                 && r.status().as_u16() == 403
-                && let Some(req) = r
+            {
+                let now = r
                     .body()
                     .as_deref()
                     .and_then(|b| serde_json::from_slice::<Value>(b).ok())
                     .as_ref()
-                    .and_then(Required::from_json)
-            {
-                return Err(anyhow::Error::new(req));
+                    .and_then(Required::from_json);
+                // 본문이 머리글보다 늦게 오면 웹소켓 쪽은 본문 없이 끝난다 — 같은 요청을 HTTP 로 한 번 더 보내 본문까지 읽는다
+                let req = match now {
+                    Some(r) => Some(r),
+                    None => late_required(pes, &key, machine).await,
+                };
+                if let Some(req) = req {
+                    return Err(anyhow::Error::new(req));
+                }
             }
             return Err(anyhow::Error::new(e).context("PES 알림에 붙지 못했어요"));
         }
@@ -281,6 +311,63 @@ mod dead_key {
     async fn refreshed_but_still_401_does_not_loop() -> anyhow::Result<()> {
         let n = refreshes_in_3s(false, crate::time::now_ms() + 3 * 86_400_000).await?;
         assert!(n <= 1, "갱신을 되풀이하지 않아요: {n}번");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod late_body {
+    //! 알림 403 의 본문(update_required)이 머리글보다 늦게 와도 읽는다(FIX-t23-t24-2 ticket-23 5)
+    use super::*;
+    use crate::account::Account;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 머리글을 먼저 보내고 0.3초 뒤에 본문을 보내는 가짜 PES(/mcp/live 403 + update_required)
+    async fn slow_403() -> anyhow::Result<String> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", l.local_addr()?);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"error":"update_required","reason":"update_required","min":"9.0.0","message":"판이 낮아요"}"#;
+                    let head = format!(
+                        "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+        Ok(base)
+    }
+
+    #[tokio::test]
+    async fn update_required_read_even_when_body_is_late() -> anyhow::Result<()> {
+        let base = slow_403().await?;
+        let d = tempfile::tempdir()?;
+        let dir = d.path().join("a1");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("key"), "pes_testkey0123456789abcdefgh")?;
+        let pes = Pes::new(
+            base,
+            Account {
+                id: "a1".to_string(),
+                dir,
+            },
+        )?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let e = match once(&pes, "m", &tx).await {
+            Ok(_) => anyhow::bail!("붙으면 안 돼요"),
+            Err(e) => e,
+        };
+        let r = e.downcast_ref::<Required>();
+        assert_eq!(r.map(|r| r.min.as_str()), Some("9.0.0"), "{e:#}");
         Ok(())
     }
 }
