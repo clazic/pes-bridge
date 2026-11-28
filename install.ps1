@@ -14,12 +14,15 @@
 #      「PES Bridge Update」(30분마다)를 등록한다
 # 연결: 예전 연결(%USERPROFILE%\.config\pes-bridge · pes-worker)은 그대로 옮겨 쓴다 — 다시 「허용」하지 않아도 된다
 # 환경변수: PES_BRIDGE_REPO(기본 clazic/pes-bridge) · PES_BRIDGE_SRC(스크립트를 받지 않고 이 폴더를 쓴다 — 시험용)
+#           PES_BRIDGE_REF(setup\ 을 받을 가지 · 꼬리표, 기본 main — 병합 전 시험 설치 · 되돌리기용. 실행 파일은 늘 최신 릴리스)
 #           PES_BRIDGE_BIN · PES_BRIDGE_UPDATE_BIN(실행 파일을 받지 않고 이 파일을 쓴다 — 시험 · 직접 빌드)
 #           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · 작업 등록을 건너뛴다)
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Repo = if ($env:PES_BRIDGE_REPO) { $env:PES_BRIDGE_REPO } else { "clazic/pes-bridge" }
+$Ref = if ($env:PES_BRIDGE_REF) { $env:PES_BRIDGE_REF } else { "refs/heads/main" }
+if ($Ref -notmatch '^[A-Za-z0-9._/-]+$') { Write-Host "PES_BRIDGE_REF 가 맞지 않아요: $Ref" -ForegroundColor Red; return }
 $Dest = Join-Path $env:USERPROFILE ".pes\bridge"
 $Bin = Join-Path $Dest "bin"
 $Setup = Join-Path $Dest "setup"
@@ -61,7 +64,7 @@ $src = $null; $tmp = $null
 if ($env:PES_BRIDGE_SRC) { $src = $env:PES_BRIDGE_SRC } else {
   $zip = Join-Path $env:TEMP "pes-bridge-$(Get-Random).zip"; $tmp = Join-Path $env:TEMP "pes-bridge-$(Get-Random)"
   try {
-    Invoke-WebRequest "https://codeload.github.com/$Repo/zip/refs/heads/main" -OutFile $zip -UseBasicParsing
+    Invoke-WebRequest "https://codeload.github.com/$Repo/zip/$Ref" -OutFile $zip -UseBasicParsing
     Expand-Archive $zip -DestinationPath $tmp -Force
     $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
   } catch { Fail "받지 못했어요: $($_.Exception.Message)"; Stop-Install; return }

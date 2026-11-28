@@ -14,12 +14,15 @@
 #   7. 옛 Node 브리지(worker.mjs · pes-worker)를 지우고, launchd 에 브리지(늘 켜 둠)와 업데이터(30분마다)를 등록한다
 # 연결: 예전 연결(~/.config/pes-bridge/accounts · token.json · key, ~/.config/pes-worker)은 그대로 옮겨 쓴다 — 다시 「허용」하지 않아도 된다
 # 환경변수: PES_BRIDGE_REPO(기본 clazic/pes-bridge) · PES_BRIDGE_SRC(스크립트를 받지 않고 이 폴더를 쓴다 — 시험용)
+#           PES_BRIDGE_REF(setup/ 을 받을 가지 · 꼬리표, 기본 main — 병합 전 시험 설치 · 되돌리기용. 실행 파일은 늘 최신 릴리스)
 #           PES_BRIDGE_BIN · PES_BRIDGE_UPDATE_BIN(실행 파일을 받지 않고 이 파일을 쓴다 — 시험 · 직접 빌드)
 #           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · launchctl 을 건너뛴다. plist 는 만든다)
 #           PES_BRIDGE_SKIP_RUNTIME=1(시험: 실행 환경 · 조사 도구 설치를 건너뛴다)
 set -e
 [[ "$(uname -s)" == Darwin ]] || { echo "이 스크립트는 macOS 용이에요. Windows 는 install.ps1 을 쓰세요(README 참고)."; exit 1; }
 REPO=${PES_BRIDGE_REPO:-clazic/pes-bridge}
+REF=${PES_BRIDGE_REF:-refs/heads/main}
+[[ $REF =~ '^[A-Za-z0-9._/-]+$' ]] || { echo "PES_BRIDGE_REF 가 맞지 않아요: $REF"; exit 1; }
 DEST="$HOME/.pes/bridge"
 LABEL=kr.seliq.pes-bridge
 ULABEL=kr.seliq.pes-bridge-update
@@ -37,7 +40,8 @@ if [[ -n ${PES_BRIDGE_SRC:-} ]]; then
   rsync -a --delete "$PES_BRIDGE_SRC/setup/" "$DEST/setup/"
 else
   T=$(mktemp -d)
-  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/refs/heads/main" | tar -xz -C "$T" --strip-components 1
+  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xz -C "$T" --strip-components 1
+  [[ -d "$T/setup" ]] || { echo "  받은 저장소($REF)에 setup/ 이 없어요 — Rust 판이 아니에요"; rm -rf "$T"; exit 1; }
   rsync -a --delete "$T/setup/" "$DEST/setup/"
   rm -rf "$T"
 fi
