@@ -12,7 +12,8 @@
 # 다시 실행해도 된다 — 없는 것은 설치, 이미 있는 것은 최신 버전으로 업그레이드 (PES 0.15 위에 그대로 덮는다).
 # 환경변수: PES_TARGET=desktop|cli (기본 auto), PES_REPO (기본 clazic/pes), PES_SKIP_KEYS=1 (키 화면 건너뛰기), PES_NO_UPGRADE=1 (업그레이드 안 함)
 #   시험·CI 용 이음매: PES_INSTALL_MIRROR=<폴더> (네트워크·git clone 대신 이 폴더가 저장소 — bootstrap 과 %USERPROFILE%\.pes\src 의 원본),
-#   PES_INSTALL_PATH_ONLY=1 (PATH 를 부른 쪽이 준 그대로 쓴다), PES_SKIP_TOOLS=1 (4단계 조사 도구 설치·업그레이드를 건너뜀)
+#   PES_INSTALL_PATH_ONLY=1 (PATH 를 부른 쪽이 준 그대로 쓴다), PES_SKIP_TOOLS=1 (4단계 조사 도구 설치·업그레이드를 건너뜀),
+#   PES_INSTALL_CLAUDE_INSTALLER=<.ps1> (PES_INSTALL_MIRROR 가 있을 때만: 공식 Claude Code 설치기 대신 이 파일을 자식 PowerShell 로 돌린다)
 
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
@@ -93,7 +94,11 @@ if (-not $Claude -and $Target -eq "desktop") {
 }
 if (-not $Claude -and $Target -ne "desktop") {
   Warn "claude 를 찾지 못해 Claude Code CLI 를 공식 설치 스크립트로 설치합니다 (https://claude.ai/install.ps1)"
-  try { Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression } catch { Fail "Claude Code CLI 설치 실패: $($_.Exception.Message)" }
+  # 자식 PowerShell 로 돌리고 끝 코드를 본다. 같은 범위에서 irm | iex 로 돌리면 공식 설치기 머리의 Set-StrictMode -Version Latest ·
+  # $ErrorActionPreference = "Stop" 가 이 설치의 나머지와 사용자 창에 남고, 설치기가 실패로 부르는 exit 가 창까지 닫는다(pes-bridge FIX-bridge-ci-1 과 같은 버그).
+  if ($env:PES_INSTALL_MIRROR -and $env:PES_INSTALL_CLAUDE_INSTALLER) { & $psExe -NoProfile -ExecutionPolicy Bypass -File $env:PES_INSTALL_CLAUDE_INSTALLER }
+  else { & $psExe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex" }
+  if ($LASTEXITCODE -ne 0) { Fail "Claude Code CLI 설치기가 실패로 끝났습니다 (끝 코드 $LASTEXITCODE)" }
   Refresh-Path
   $cmd = Get-Command claude -ErrorAction SilentlyContinue; if ($cmd) { $Claude = $cmd.Source }
 }
