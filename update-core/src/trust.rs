@@ -5,9 +5,14 @@ use crate::manifest::Manifest;
 use crate::reason::{Fail, Reason};
 use minisign_verify::{Error as SigError, PublicKey, Signature};
 
-/// 운영 공개 키(minisign base64, 두 개까지 — 지금 키 + 다음 키).
-/// 아직 운영 키를 만들지 않았다(티켓 24: 진짜 키는 사람이 저장소 밖에서 만든다). 그래서 지금 배포 빌드는 어떤 목록도 믿지 않는다 —
-/// 운영 키를 만들면 공개 키 줄만 여기에 더한다.
+/// 운영 공개 키(minisign base64, 두 개까지 — 운영 키 + 다음 키, 설계 6-3 · 릴리스 계획 U3).
+/// 아직 운영 키를 만들지 않았다(티켓 24: 진짜 키는 사람이 저장소 밖에서 만든다). 그래서 지금 배포 빌드는 어떤 목록도 믿지 않는다.
+///
+/// 넣는 법(docs/RELEASE.md (나)):
+/// - 값은 각 공개 키 파일(`minisign -G` 가 만든 `.pub`)의 **둘째 줄** — `RW` 로 시작하는 base64 한 줄. 첫 줄(untrusted comment)은 넣지 않는다.
+/// - 운영 키를 먼저, 다음 키를 둘째로: `&["RW…운영 키…", "RW…다음 키…"]`. 비밀 키(`.key`)는 절대 저장소에 두지 않는다.
+/// - 넣은 뒤 `cargo test`(아래 시험이 꼴을 본다), 배포 빌드의 `--build-info` 가 `production_keys=2`(`scripts/release-check.sh`).
+/// - 키 교체: 다음 키를 이미 박아 두었으므로 다음 키로 서명한 새 판에서 옛 키를 빼고 새 다음 키를 더한다.
 pub const PRODUCTION_KEYS: &[&str] = &[];
 
 /// 이 빌드가 시험 키를 믿을 수 있나 — debug 빌드만(배포는 cargo build --release, scripts/release-check.sh 가 trust=production 을 확인)
@@ -133,4 +138,33 @@ pub fn build_info() -> String {
         if TEST_BUILD { "test" } else { "production" },
         PRODUCTION_KEYS.len()
     )
+}
+
+#[cfg(test)]
+mod production_keys_tests {
+    use super::*;
+
+    /// 사람이 PRODUCTION_KEYS 에 넣은 값이 minisign 공개 키 꼴(.pub 둘째 줄)이고 두 개를 넘지 않는지 — 첫 줄이나 비밀 키를 넣은 실수를 막는다
+    #[test]
+    fn production_keys_are_minisign_public_keys_at_most_two() {
+        assert!(PRODUCTION_KEYS.len() <= 2, "운영 키 + 다음 키, 두 개까지");
+        for k in PRODUCTION_KEYS {
+            assert!(
+                k.starts_with("RW"),
+                "공개 키 파일의 둘째 줄(RW…)만 넣어요: {k}"
+            );
+            assert!(
+                PublicKey::from_base64(k).is_ok(),
+                "공개 키로 읽히지 않아요: {k}"
+            );
+        }
+        assert!(Trust::production().is_ok());
+        let mut uniq: Vec<&&str> = PRODUCTION_KEYS.iter().collect();
+        uniq.dedup();
+        assert_eq!(
+            uniq.len(),
+            PRODUCTION_KEYS.len(),
+            "같은 키를 두 번 넣지 않아요"
+        );
+    }
 }

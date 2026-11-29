@@ -1,0 +1,110 @@
+# pes-bridge 릴리스 차례
+
+첫 Rust 판(`v0.1.0`)을 기준으로 쓴 차례다. 결정 근거: think-pes `docs/adr/0010-node-to-rust-bridge-migration.md`(순서), 설계 `research/24-bridge-updater-design.md` 4-3(목록 파일) · 6절(서명), 릴리스 계획 `reports/bridge-release-plan.md`.
+
+- 「판」은 모두 **브리지 판**(`bridge/Cargo.toml` 의 semver, 브리지 · 업데이터 같은 판)이다.
+- **[승인]** 이 붙은 단계는 바깥에 쓰거나 사용자에게 닿는 일이라 단계마다 따로 승인을 받고 사람이 한다.
+- 서명 키는 **두 개**다: 운영 키(평소 서명) + 다음 키(운영 키를 잃거나 샜을 때 넘어갈 키). 두 공개 키를 첫 판부터 실행 파일에 박는다.
+- 비밀 키는 저장소 · m1 · 클라우드 동기화 폴더에 두지 않는다. 저장소는 `.gitignore`(`*.key` · `minisign.key` · `*.minisign`)와 시험 `repo_no_secret_key`(`update/tests/update.rs`, CI 의 `cargo test` 에서 돎 — 비밀 키 파일 첫 줄 꼴이 저장소 파일에 있으면 실패)로 막는다.
+
+## (가) 키 만들기 — 사람이, 저장소 밖에서, 한 번
+
+```sh
+brew install minisign
+# 저장소가 아닌 폴더에서. -W(암호 없음)는 쓰지 않는다. 암호를 두 번 묻는다
+mkdir -p ~/.minisign && chmod 700 ~/.minisign
+minisign -G -s ~/.minisign/pes-bridge.key -p ~/.minisign/pes-bridge.pub
+# 다음 키는 처음부터 다른 오프라인 저장 장치에서 만든다(개발 Mac 에 남기지 않는다)
+minisign -G -s /Volumes/<오프라인2>/pes-bridge-next.key -p /Volumes/<오프라인2>/pes-bridge-next.pub
+```
+
+- 두 암호는 비밀번호 관리자에 따로 적는다. 키 파일과 같은 장치에 적지 않는다.
+- 운영 비밀 키 사본 하나를 암호화된 오프라인 저장 장치(다음 키와 다른 장치)에 둔다.
+- 백업 확인: 사본으로 아무 파일이나 서명하고 `minisign -V -p ~/.minisign/pes-bridge.pub -m <파일>` 로 확인한다(해마다 한 번 더).
+- 확인: `git status --ignored` 에 키 파일이 보이지 않아야 한다.
+
+## (나) 공개 키를 PRODUCTION_KEYS 에 넣는 커밋 — [승인]
+
+1. 각 `.pub` 의 **둘째 줄**(`RW` 로 시작하는 base64)만 가져온다. 공개 키는 비밀이 아니다.
+2. `update-core/src/trust.rs`:
+   ```rust
+   pub const PRODUCTION_KEYS: &[&str] = &["RW…운영 키…", "RW…다음 키…"];
+   ```
+   같은 자리 주석의 「아직 운영 키를 만들지 않았다」 줄도 고친다.
+3. `cargo fmt` · `cargo clippy --workspace --all-targets -- -D warnings` · `cargo test --workspace`(시험 `production_keys_are_minisign_public_keys_at_most_two` 가 꼴을 본다).
+4. `cargo build --release -p pes-bridge -p pes-bridge-update` 뒤 `sh scripts/release-check.sh target/release/pes-bridge target/release/pes-bridge-update` 가 `production_keys=2` 로 통과.
+5. [승인] 커밋 push → CI `test install` 초록.
+
+순서 주의: `release-build.yml` 의 검사가 `production_keys>=1` 을 요구하므로, 이 커밋 **전에** 꼬리표를 달면 빌드가 「운영 공개 키가 없어요」로 실패한다(안전장치).
+
+## (다) 꼬리표 → 배포 빌드 산출물 받기 — [승인]
+
+```sh
+git tag -a v0.1.0 -m "pes-bridge 0.1.0"     # 공개 키를 넣은 커밋 위에
+git push origin v0.1.0                       # [승인]
+```
+
+- `release build` 워크플로가 macOS arm64 · macOS x86_64 · Windows x86_64 에서 `cargo build --release --locked` 와 `release-check.sh` 를 돌리고 산출물 3묶음(`pes-bridge-<플랫폼>`)을 남긴다. 릴리스는 만들지 않는다.
+- 받기: `gh run download <run> -R clazic/pes-bridge -D ~/pes-release/0.1.0`
+- 맥 두 가지는 `sh scripts/release-check.sh ~/pes-release/0.1.0/pes-bridge-macos-*/pes-bridge*` 로 다시 본다(받은 파일에 실행 권한이 없으면 `chmod +x` 먼저). Windows 것은 Windows PC 에서 `pes-bridge.exe --build-info`.
+
+## (라) 목록 파일 만들기 → 서명
+
+```sh
+# 1. 이름 바꾼 복사본 6개 + manifest.json
+sh scripts/make-manifest.sh 0.1.0 ~/pes-release/0.1.0 > ~/pes-release/0.1.0/manifest.json
+# 2. 서명(운영 키). 암호는 minisign 이 묻는다. 서명 뒤 minisign -V 로 확인까지 한다
+sh scripts/sign-manifest.sh ~/.minisign/pes-bridge.key ~/.minisign/pes-bridge.pub ~/pes-release/0.1.0/manifest.json
+```
+
+`make-manifest.sh`:
+- 입력은 판과 받은 산출물 폴더(`<폴더>/pes-bridge-<플랫폼>/pes-bridge[.exe]` · `pes-bridge-update[.exe]`), 셋째 인자로 복사본 폴더(기본 `<폴더>/upload`).
+- 파일 이름: `pes-bridge-<판>-<플랫폼>` · `pes-bridge-update-<판>-<플랫폼>`, Windows 는 끝에 `.exe`. 플랫폼은 `macos-aarch64` · `macos-x86_64` · `windows-x86_64`(업데이터의 `platform_key()` 와 설치기가 보는 열쇠).
+- 목록은 설계 4-3 꼴: `schema 1` · `channel stable` · `version` · `released_at`(UTC) · `needs_reinstall` · `updater_min` · `notes_ko` · `artifacts.<플랫폼>.{bridge,updater}.{file,sha256,size}`. 해시 · 크기는 복사본에서 잰다.
+- 고를 수 있는 값: `PES_NOTES_KO="한 줄 설명"`, `PES_UPDATER_MIN=0.1.0`(기본 빈값), `PES_NEEDS_REINSTALL=1`(기본 false).
+- 멈추는 경우(아무것도 출력하지 않음): 판 꼴이 `0.1.0` 꼴이 아님(`v` 붙임 · 숫자 둘 · 뒤꼬리 등), `bridge/Cargo.toml` · `update/Cargo.toml` 판과 다름, 파일 빠짐 · 빈 파일, 한 플랫폼의 브리지와 업데이터가 같은 파일.
+
+`sign-manifest.sh`:
+- `minisign -S -s <비밀 키> -m manifest.json -x manifest.json.minisig -t "pes-bridge <판> stable"` 를 부르고 `minisign -V -p <공개 키>` 로 확인, 서명의 셋째 줄(믿을 수 있는 주석)까지 본다. 실패하면 서명 파일을 지운다.
+- 거절: minisign 없음(`brew install minisign` 안내), 비밀 키가 이 저장소나 다른 git 작업 폴더 안, 공개 키가 `PRODUCTION_KEYS` 에 없음, 목록의 channel 이 stable 이 아님.
+- 이 스크립트는 비밀 키 파일을 열지 않는다(경로만 minisign 에 넘김).
+- **다음 키로 서명하는 길**(운영 키를 잃거나 샜을 때): 오프라인 장치를 꽂고 `sh scripts/sign-manifest.sh /Volumes/<오프라인2>/pes-bridge-next.key /Volumes/<오프라인2>/pes-bridge-next.pub manifest.json`. 이 판은 반드시 **판을 올려** 내고, 같은 판에서 `PRODUCTION_KEYS` 를 「다음 키 + 새로 만든 다음 키」로 바꾼다. 샜을 때는 최소 브리지 판(PES 서버 `MIN_BRIDGE_VERSION`)도 그 판으로 올린다 — [승인 · 배포].
+- 서명한 뒤 `manifest.json` 을 한 글자도 고치지 않는다(고치면 다시 서명).
+
+리허설(공개 전, 권함): 맥 배포 빌드의 `pes-bridge-update` 를 임시 폴더로 돌린다 — `PES_UPDATE_HOME=<임시> PES_UPDATE_URL=http://127.0.0.1:<포트>/manifest.json`. 목록 · 서명 · 실행 파일을 그 로컬 서버에서 주고 로그에 서명 확인 통과가 남는지 본다(minisign 기본 서명 꼴이 업데이터와 맞는지 여기서 처음 확인된다).
+
+## (마) 릴리스 올리기 · 공개 — [승인 · 바깥 쓰기]
+
+```sh
+cd ~/pes-release/0.1.0
+gh release create v0.1.0 -R clazic/pes-bridge --draft --verify-tag --title "pes-bridge 0.1.0" --notes-file notes.md \
+  upload/pes-bridge-0.1.0-* upload/pes-bridge-update-0.1.0-* manifest.json manifest.json.minisig
+# 초안 화면에서 파일 8개 · 크기를 본 뒤
+gh release edit v0.1.0 -R clazic/pes-bridge --draft=false --latest
+```
+
+- pre-release 로 올리지 않는다 — 설치기(`install.sh` · `install.ps1`)와 업데이터가 `releases/latest/download/manifest.json` 을 본다.
+- 확인: `curl -fsSIL https://github.com/clazic/pes-bridge/releases/latest/download/manifest.json` 이 200, `curl -fsSL …/manifest.json.minisig | sed -n 3p` 이 `trusted comment: pes-bridge 0.1.0 stable`.
+
+## (바) 시험 PC 설치 — [승인]
+
+main 병합 전이라 설치 스크립트 · `setup/` 은 꼬리표에서 받는다.
+
+- macOS: `curl -fsSL https://raw.githubusercontent.com/clazic/pes-bridge/v0.1.0/install.sh | PES_BRIDGE_REF=v0.1.0 zsh`
+- Windows: `$env:PES_BRIDGE_REF='v0.1.0'; irm https://raw.githubusercontent.com/clazic/pes-bridge/v0.1.0/install.ps1 | iex`
+- 볼 것: 판 `rust-0.1.0`, 예전 계정이 `pes-bridge --list` 에 모두, PES 「내 컴퓨터」 붙어 있음, 조사 · 채팅 · 다듬기, 옛 Node 판이 꺼짐, 30분 뒤 업데이터 로그 「새 판 없음」, Gatekeeper · Defender · SmartScreen 경고.
+
+## (사) Node 마지막 판 안내 — [승인 · main 쓰기]
+
+- main 의 Node 판에 「설치 명령을 다시 실행해 Rust 판으로 옮기세요」 안내를 하루 한 번 띄우는 마지막 판을 넣고 꼬리표 `node-final`. 자동 설치는 하지 않는다(ADR 0010).
+- 관리자 「PES 브리지 컴퓨터」의 브리지 판이 마지막 Node 판 또는 `rust-…` 만 남으면 다음 단계.
+
+## (아) main 병합 — [승인 · main 쓰기]
+
+- bridge-int 를 main 에 합친다. 직후 CI `test install`, 깨끗한 임시 HOME 에서 README 설치 명령이 `--version` 까지 가는지.
+- 같은 날 사용자 안내(계정 더하기는 이제 `~/.pes/bridge/bin/pes-bridge --add`).
+- 마지막으로 PES 서버의 최소 브리지 판(`MIN_BRIDGE_VERSION`)을 정하는 일은 따로 [승인 · 배포] — Node 판이 0 대가 된 뒤.
+
+## 다음 판(0.1.1 …)
+
+(다)~(마)만 되풀이한다: Cargo 판 올림 커밋 → 꼬리표 → 산출물 → `make-manifest.sh <새 판>` → `sign-manifest.sh` → 초안 → 공개. 업데이터는 깔린 판보다 높은 판만 깔므로 공개한 판을 같은 판으로 다시 내지 않는다(고칠 것이 있으면 판을 올린다).
