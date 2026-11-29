@@ -55,7 +55,8 @@ jobs:
         shell: powershell
         run: if (Test-Path "$env:TEMP\pes-tools-install.log") { Get-Content "$env:TEMP\pes-tools-install.log" -Tail 80 -Encoding UTF8 }
       - name: 확인
-        shell: powershell
+        # 확인 스크립트에 한글 오류 글이 있어 PowerShell 7 로 돈다 — Windows PowerShell 5.1 은 Actions 임시 .ps1(BOM 없음)을 ANSI 로 읽어 따옴표가 깨진다(설치 자체는 위 단계가 5.1 로 시험)
+        shell: pwsh
         run: |
           $d = Join-Path $env:USERPROFILE ".pes\bridge"
           & (Join-Path $d "bin\pes-bridge.exe") --version
