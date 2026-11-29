@@ -57,7 +57,15 @@ mod t {
             }
             // offline: PES 에 닿지 않아 준비되지 않은 판(교체 순간 PES 가 끊김 흉내) — fake-pes-up 파일이 생기면 준비됨
             let pes_up = l.root.join("fake-pes-up");
-            if mode == "outdated" {
+            if mode == "acct_offline" {
+                // 계정을 읽어 돌리는데 PES 가 끊겨 알림에 못 붙은 옛 판(교체 순간 PES 끊김)
+                ctrl.set_state(RunState::Offline);
+                ctrl.set_accounts(1);
+            } else if mode == "acct_dead" {
+                // 계정은 있는데 키가 죽어 일할 계정이 없는 옛 판 — 새 판도 unlinked 면 판 탓이 아니다
+                ctrl.set_state(RunState::Unlinked);
+                ctrl.set_accounts(1);
+            } else if mode == "outdated" {
                 // PES 가 이 판도 낮다고 함(update_required) — 더 새 판이 있어야 붙는다
                 ctrl.set_state(RunState::Outdated);
             } else if mode == "unlinked" {
@@ -388,7 +396,7 @@ mod t {
                 if health(&l).await.is_some_and(|h| {
                     matches!(
                         h.state.as_str(),
-                        "ready" | "starting" | "blocked" | "offline"
+                        "ready" | "starting" | "blocked" | "offline" | "unlinked"
                     )
                 }) {
                     return Ok(());
@@ -1747,6 +1755,101 @@ mod t {
         Ok(())
     }
 
+    /// (브리지 재검수 4 · A) 교체 전 판은 계정을 읽어 돌리고 있었는데(accounts > 0) PES 가 끊겨 알림에는 못 붙었다 —
+    /// 새 판만 unlinked(계정 폴더 · 토큰을 못 읽음)면 판 탓으로 되돌린다. 옛 판도 키가 죽어 unlinked 였으면 판 탓 아님
+    async fn u36_unlinked_after_old_had_accounts(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "acct_offline").await?;
+        e.publish(k, "0.2.0", "unlinked", Pub::default())?;
+        let (code, err) = e.check_pes_up().await?;
+        ensure(
+            code == 1 && err.contains("rollback ok"),
+            &format!("옛 판은 계정을 읽었는데 새 판만 계정이 없다는데 받아 줌: {code} {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            "bin 이 옛 판으로 돌아오지 않음",
+        )?;
+        let e2 = Env::new(k, "acct_dead").await?;
+        e2.publish(k, "0.2.0", "unlinked", Pub::default())?;
+        let (code2, err2) = e2.check_pes_up().await?;
+        ensure(
+            code2 == 0 && !err2.contains("rollback"),
+            &format!("옛 판도 일할 계정이 없었는데 판 탓으로 봄: {code2} {err2}"),
+        )?;
+        Ok(())
+    }
+
+    /// (브리지 재검수 4 · B) 교체 전 판은 PES 가 받아 알림에 붙어 있었는데 새 판만 「판이 낮다」(outdated) — 새 판의 판 글자 고장으로 되돌린다
+    async fn u37_outdated_after_old_was_live(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "live").await?;
+        e.publish(k, "0.2.0", "outdated", Pub::default())?;
+        let (code, err) = e.check_pes_up().await?;
+        ensure(
+            code == 1 && err.contains("rollback ok"),
+            &format!("옛 판은 받았는데 새 판만 낮다는데 받아 줌: {code} {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.1.0",
+            "bin 이 옛 판으로 돌아오지 않음",
+        )?;
+        Ok(())
+    }
+
+    /// (브리지 재검수 4 · C) 깐 판도 낮다고 해 바로 다시 확인했는데 그 확인이 실패했다(배포 서버 고장) —
+    /// 앞의 설치는 성공으로 남고(종료 코드 0), 다시 확인의 실패는 따로 기록한다
+    async fn u38_recheck_failure_keeps_install_ok(k: &Keys) -> Result<()> {
+        let e = Env::new(k, "ok").await?;
+        e.publish(k, "0.2.0", "outdated", Pub::default())?;
+        let base = e.base.to_string();
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge-update"));
+        c.kill_on_drop(true)
+            .args(["check", "--now"])
+            .env("PES_UPDATE_HOME", &e.home)
+            .env("PES_UPDATE_URL", &e.url)
+            .env("PES_UPDATE_SERVICE", "direct")
+            .env("PES_UPDATE_READY_SEC", "8")
+            .env("PES_UPDATE_STABLE_SEC", "3")
+            .env("PES_BASE", &base)
+            .env("PES_UPDATE_TEST_PUBKEY", &e.pk)
+            .env_remove("PES_BRIDGE_NO_UPDATE")
+            .env_remove("PES_UPDATE_TEST_CRASH_AT")
+            .env_remove("PES_UPDATE_LOG");
+        let child = c.output();
+        let broke = async {
+            // 0.2.0 으로 바꾼 뒤(준비 확인 동안) 배포 서버가 고장 난다 — 다시 확인은 목록을 받지 못한다
+            let until = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < until {
+                if e.bin_version().await.ok().as_deref() == Some("rust-0.2.0") {
+                    if let Ok(mut g) = e.files.lock() {
+                        for it in g.values_mut() {
+                            it.status = 500;
+                        }
+                    }
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        };
+        let (o, broke) = tokio::join!(child, broke);
+        let o = o?;
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        ensure(broke, &format!("0.2.0 으로 바꾸지 않음: {err}"))?;
+        ensure(
+            o.status.code() == Some(0),
+            &format!("깐 것은 성공인데 종료 코드 {:?}: {err}", o.status.code()),
+        )?;
+        ensure(
+            err.contains("check fail"),
+            &format!("다시 확인의 실패를 기록하지 않음: {err}"),
+        )?;
+        ensure(
+            e.bin_version().await? == "rust-0.2.0",
+            &format!("깐 판이 그대로가 아님: {err}"),
+        )?;
+        Ok(())
+    }
+
     /// (재검수 4) 옛 브리지가 끝내라는 말을 듣지 않고 우리 설치의 프로세스로도 확인되지 않으면(강제로 끄지 않음) —
     /// 말없이 넘어가지 않고 교체 실패로 적는다. bin 은 옛 판으로 되돌리고(판 탓 아님 · bad 없음) 옛 프로세스는 그대로 일한다
     async fn u26_old_refuses_to_stop(k: &Keys) -> Result<()> {
@@ -1991,6 +2094,9 @@ mod t {
             u33_pes_5xx_is_unreachable,
             u34_outdated_new_version_looks_for_newer,
             u35_unlinked_is_not_the_versions_fault,
+            u36_unlinked_after_old_had_accounts,
+            u37_outdated_after_old_was_live,
+            u38_recheck_failure_keeps_install_ok,
             u15_production_trust,
             u16_no_secrets,
             repo_no_secret_key,

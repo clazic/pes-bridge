@@ -143,8 +143,6 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     res
 }
 
-/// 이름 바꾸기 — Windows 에서는 다른 프로세스(백신 · 색인 · 그 파일을 읽는 중인 업데이터)가 잠깐 파일을 쥐면 실패한다.
-/// 다섯 번(0.05 · 0.1 · 0.2 · 0.4초 간격) 해 보고, 끝내 안 되면 눈에 띄게 로그를 남기고 오류를 돌려준다(성공으로 치지 않는다)
 /// 다시 시도 사이 기다림 — tokio 다중 일꾼 런타임 안(async 작업)이면 block_in_place 로 그 일꾼의 다른 작업을 넘기고 기다린다
 /// (async 에서 thread::sleep 으로 일꾼을 막지 않게, 재검수 3 · 5). 런타임 밖 · spawn_blocking 안 · 단일 일꾼 런타임은 그냥 잔다
 fn pause(d: std::time::Duration) {
@@ -156,6 +154,8 @@ fn pause(d: std::time::Duration) {
     }
 }
 
+/// 이름 바꾸기 — Windows 에서는 다른 프로세스(백신 · 색인 · 그 파일을 읽는 중인 업데이터)가 잠깐 파일을 쥐면 실패한다.
+/// 다섯 번(0.05 · 0.1 · 0.2 · 0.4초 간격) 해 보고, 끝내 안 되면 눈에 띄게 로그를 남기고 오류를 돌려준다(성공으로 치지 않는다)
 fn rename_retry(from: &Path, to: &Path) -> Result<()> {
     let mut wait = std::time::Duration::from_millis(50);
     let mut last = None;

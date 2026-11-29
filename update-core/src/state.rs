@@ -57,6 +57,9 @@ pub struct UpdateState {
     /// 교체 전 브리지가 「준비됨」이었나 — 아니었으면(PES 가 컴퓨터를 막음 등) 되돌린 옛 판 확인에서 준비됨을 요구하지 않는다(새 판의 준비됨 확인은 건너뛰지 않는다)
     #[serde(default = "yes")]
     pub prev_ready: bool,
+    /// 교체 전 브리지가 계정을 읽어 돌리고 있었나(알림에 붙음, 또는 계정 수 > 0 이고 unlinked 아님) — 새 판만 unlinked 면 판 탓(브리지 재검수 4 · A)
+    #[serde(default)]
+    pub prev_linked: bool,
     /// 바빠서 기다리기 시작한 때
     pub waiting_since: Option<u64>,
     /// 연달아 받기 실패한 수(3번이면 PES 알림)

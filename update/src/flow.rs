@@ -275,7 +275,21 @@ pub async fn run(cfg: &Cfg, log: &Log) -> Outcome {
         "PES 가 깐 판도 낮다고 해요 — 더 새 판이 있는지 바로 다시 확인해요",
     );
     let again = check_once(&mut r).await;
-    if again.result == "skip" { o } else { again }
+    // 더 새 판을 깔았으면 그 결과. 없거나(skip) 다시 확인이 실패 · 기다림이면 앞의 설치 결과를 돌려준다 —
+    // 다시 확인의 실패는 그 단계(check fail …)로 이미 따로 기록했다(브리지 재검수 4 · C)
+    if again.result == "ok" {
+        again
+    } else {
+        if again.result != "skip" {
+            r.step(
+                "check",
+                "note",
+                again.reason,
+                "더 새 판 찾기는 실패했지만 깐 판은 그대로 둬요 — 다음 확인 때 다시 찾아요",
+            );
+        }
+        o
+    }
 }
 
 async fn check_once(r: &mut Run<'_>) -> Outcome {
@@ -517,12 +531,15 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
     let mut old_pid = None;
     let mut prev_live = false;
     let mut prev_ready = true;
+    let mut prev_linked = false;
     if let Some(c) = &cl {
         match c.health().await {
             Ok(h) => {
                 old_pid = Some(h.pid);
                 prev_live = h.live_connected;
                 prev_ready = h.state == "ready";
+                // 계정을 읽어 돌리고 있었다(PES 가 끊겨 알림에는 못 붙었어도) — 키가 죽어 일할 계정이 없던 것(unlinked)은 빼고
+                prev_linked = h.live_connected || (h.accounts > 0 && h.state != "unlinked");
             }
             Err(_) if pid_alive(c.info.pid) => {
                 // 켜져 있는데 답이 없으면 일하는 중일 수 있다 — 바꾸지 않는다
@@ -578,6 +595,7 @@ async fn swap(r: &mut Run<'_>, msha: &str) -> Outcome {
     r.st.old_pid = old_pid;
     r.st.prev_live = prev_live;
     r.st.prev_ready = prev_ready;
+    r.st.prev_linked = prev_linked;
     r.st.waiting_since = None;
     r.st.waiting_noted = false;
     r.st.health_waits = 0;
@@ -840,7 +858,7 @@ fn installed_while_off(r: &mut Run<'_>, msha: &str) -> Outcome {
 /// 7. 건강 확인 → 성공이면 done, 아니면 되돌리기
 async fn finish(r: &mut Run<'_>, msha: &str) -> Outcome {
     let to = r.st.to.as_deref().unwrap_or_default().to_string();
-    match health_check(r, &to, r.st.old_pid, r.st.prev_live).await {
+    match health_check(r, &to, r.st.old_pid, r.st.prev_live, r.st.prev_linked).await {
         Err(Hold::Wait(reason, d)) => {
             // 판 탓이 아니다 — bad 로 적지 않고 되돌리지도 않는다. 새 판은 그대로 두고 다음 실행(정리 단계)이 마저 확인한다
             r.st.health_waits = r.st.health_waits.saturating_add(1);
@@ -920,10 +938,11 @@ async fn health_check(
     to: &str,
     old_pid: Option<u32>,
     prev_live: bool,
+    prev_linked: bool,
 ) -> Result<Healthy, Hold> {
     let pid = match wait_new_ready(r, to, old_pid).await? {
         Ok(pid) => pid,
-        Err(last) => return not_ready_verdict(r, last, prev_live).await,
+        Err(last) => return not_ready_verdict(r, last, prev_live, prev_linked).await,
     };
     let live_seen = stay_ready(r, pid).await?;
     if prev_live && !live_seen {
@@ -987,10 +1006,17 @@ async fn wait_new_ready(
 
 /// 새 판은 켜져 판도 맞는데 준비되지 못했다 — 알린 까닭으로 판 탓인지 가린다(재검수 1 · 2, 브리지 재검수 3).
 /// - blocked(사람이 PES 에서 막음): 판 탓 아님, 제한 없이 기다림(Hold::Wait)
-/// - outdated(PES 가 이 판도 낮다고 함): 판이 깨진 것이 아니다. 깐 것으로 끝내고 곧바로 더 새 판을 찾는다 — 기다리면 더 새 판도 못 받는다
-/// - unlinked(일할 계정 없음 · 키가 죽음): 판 탓 아님, 깐 것으로 끝냄. 다만 교체 전 판은 알림에 붙어 있었으면 새 판 탓
+/// - outdated(PES 가 이 판도 낮다고 함): 판이 깨진 것이 아니다. 깐 것으로 끝내고 곧바로 더 새 판을 찾는다 — 기다리면 더 새 판도 못 받는다.
+///   다만 교체 전 판은 PES 가 받아 알림에 붙어 있었으면(prev_live) 새 판의 판 글자가 고장 난 것 — 판 탓(브리지 재검수 4 · B)
+/// - unlinked(일할 계정 없음 · 키가 죽음): 판 탓 아님, 깐 것으로 끝냄. 다만 교체 전 판이 계정을 읽어 돌리고 있었으면(prev_linked:
+///   알림에 붙음, 또는 PES 가 끊겨 못 붙었어도 계정 수 > 0 이고 unlinked 가 아님) 새 판이 계정 폴더 · 토큰을 못 읽는 것 — 판 탓(재검수 4 · A)
 /// - 그 밖: PES 에 닿지 않으면(5xx 포함) 기다림, 새 판만 offline 이면 3번까지 기다림, 아니면 판 탓(Hold::Fail)
-async fn not_ready_verdict(r: &Run<'_>, last: RunState, prev_live: bool) -> Result<Healthy, Hold> {
+async fn not_ready_verdict(
+    r: &Run<'_>,
+    last: RunState,
+    prev_live: bool,
+    prev_linked: bool,
+) -> Result<Healthy, Hold> {
     let secs = r.cfg.ready.as_secs();
     match last {
         RunState::Blocked => Err(Hold::Wait(
@@ -999,18 +1025,25 @@ async fn not_ready_verdict(r: &Run<'_>, last: RunState, prev_live: bool) -> Resu
                 "새 판이 {secs}초 안에 준비되지 못했어요 — PES 가 이 컴퓨터를 막고 있어 판 탓으로 보지 않고 다음에 다시 확인해요"
             ),
         )),
+        RunState::Outdated if prev_live => Err(Fail::new(
+            Reason::NotReady,
+            format!(
+                "교체 전 판은 PES 가 받아 알림에 붙어 있었는데 새 판만 판이 낮다고 해요(상태 outdated — 새 판의 판 글자 고장) — {secs}초"
+            ),
+        )
+        .into()),
         RunState::Outdated => Ok(Healthy {
             note: " (PES 가 이 판도 낮다고 해 준비됨은 확인하지 못했어요 — 더 새 판을 바로 찾아요)"
                 .to_string(),
             look_newer: true,
         }),
-        RunState::Unlinked if !prev_live => Ok(Healthy::plain(
+        RunState::Unlinked if !prev_linked => Ok(Healthy::plain(
             " (일할 계정이 없거나 연결이 끊겨 준비됨은 확인하지 못했어요 — 계정을 붙이면 이 판으로 일해요)",
         )),
         RunState::Unlinked => Err(Fail::new(
             Reason::NotReady,
             format!(
-                "교체 전 판은 알림에 붙어 있었는데 새 판은 일할 계정이 없다고 해요(상태 unlinked) — {secs}초"
+                "교체 전 판은 계정을 읽어 돌리고 있었는데 새 판은 일할 계정이 없다고 해요(상태 unlinked) — {secs}초"
             ),
         )
         .into()),
