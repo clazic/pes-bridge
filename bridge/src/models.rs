@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -296,30 +295,33 @@ pub async fn read(home: &Path, cwd: &Path) -> Value {
     json!({ "list": list, "def": def, "ready": ready })
 }
 
-/// 읽은 목록(컴퓨터에 하나 — 계정들이 함께 쓴다). 모델이 하나라도 있을 때만 50분 둔다
+/// 읽은 목록(컴퓨터에 하나 — 계정들이 함께 쓴다). 모델이 하나라도 있을 때만 50분 둔다.
+/// 잠금(tokio Mutex)을 읽는 동안 쥔다 — 계정 여럿이 동시에 처음 붙어도 AI 를 한 번만 띄우고, 뒤 계정은 그 결과를 받는다(FIX-bridge-rel-low 6)
 #[derive(Default)]
-pub struct Cache(Mutex<Option<(Instant, Value)>>);
+pub struct Cache(tokio::sync::Mutex<Option<(Instant, Value)>>);
 
 impl Cache {
-    fn fresh(&self) -> Option<Value> {
-        let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        g.as_ref()
-            .filter(|(at, _)| at.elapsed() < FRESH)
-            // clone: 목록 — 잠금 밖에서 계정마다 올린다(잠금을 쥔 채 기다리지 않게)
-            .map(|(_, v)| v.clone())
-    }
-    fn keep(&self, v: &Value) {
-        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // clone: 목록 — 다음 계정 · 다음 붙음이 다시 쓸 몫
-        *g = Some((Instant::now(), v.clone()));
-    }
     pub async fn get(&self, home: &Path, cwd: &Path) -> Value {
-        if let Some(v) = self.fresh() {
-            return v;
+        self.get_with(|| read(home, cwd)).await
+    }
+    /// 읽는 법을 받아(시험은 가짜 읽기) 목록을 준다
+    async fn get_with<F, Fut>(&self, read: F) -> Value
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Value>,
+    {
+        let mut g = self.0.lock().await;
+        if let Some((at, v)) = g.as_ref()
+            && at.elapsed() < FRESH
+        {
+            // clone: 목록 — 잠금을 놓은 뒤 계정마다 올린다
+            return v.clone();
         }
-        let v = read(home, cwd).await;
+        // 모델이 없으면(AI 없음 · 읽기 실패) 두지 않는다 — 다음 부탁이 다시 읽는다(Node 와 같다)
+        let v = read().await;
         if has_models(&v) {
-            self.keep(&v);
+            // clone: 목록 — 다음 계정 · 다음 붙음이 다시 쓸 몫
+            *g = Some((Instant::now(), v.clone()));
         }
         v
     }
@@ -487,6 +489,32 @@ mod tests {
     fn summary_names_counts_and_ready() {
         let c = json!({ "list": { "codex": [{}, {}] }, "def": {}, "ready": { "claude-code": false, "codex": true, "opencode": false } });
         assert_eq!(summary(&c), "Codex 2개 · 붙은 AI: Codex");
+    }
+
+    /// 계정 여럿이 동시에 처음 붙어도 AI 목록은 한 번만 읽는다(FIX-bridge-rel-low 6) — 모두 같은 목록을 받는다
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_read_happens_once_for_many_accounts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(Cache::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            // clone: Arc — 계정 넷이 같은 캐시 · 셈을 함께 쓴다
+            let (cache, reads) = (Arc::clone(&cache), Arc::clone(&reads));
+            set.spawn(async move {
+                cache
+                    .get_with(|| async move {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        json!({ "list": { "codex": [{ "id": "gpt-a" }] }, "def": {}, "ready": {} })
+                    })
+                    .await
+            });
+        }
+        let got = set.join_all().await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "AI 목록을 한 번만 읽어요");
+        assert!(got.iter().all(has_models), "모두 같은 목록을 받아요");
     }
 
     /// 실패(닿지 않음 · 답 전에 끊김 · 4xx · 5xx)는 오류 값 · 상태로 돌아올 뿐 멈추지 않는다
