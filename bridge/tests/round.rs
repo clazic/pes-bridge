@@ -93,6 +93,10 @@ struct Fake {
     computer_down: bool,
     /// /mcp/live 가 503(알림에 붙지 못함)
     live_down: bool,
+    /// 받은 모델 목록(POST /mcp/models) — {headers: {authorization, content-type, user-agent}, body}
+    models: Vec<Value>,
+    /// /mcp/models 가 답할 HTTP 상태(0 = 200 {ok: true}) — 실패 시험
+    models_status: u16,
 }
 
 type St = Arc<Mutex<Fake>>;
@@ -335,6 +339,26 @@ async fn plain(State(st): State<St>, uri: axum::http::Uri, h: HeaderMap, body: B
     }
     let b: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     match path {
+        "/mcp/models" => {
+            let hv = |k: &str| {
+                h.get(k)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let mut f = lock(&st);
+            f.models.push(json!({
+                "headers": { "authorization": hv("authorization"), "content-type": hv("content-type"), "user-agent": hv("user-agent") },
+                "body": b,
+            }));
+            match f.models_status {
+                0 => jr(StatusCode::OK, json!({ "ok": true })),
+                s => jr(
+                    StatusCode::from_u16(s).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    json!({ "error": "시험 실패" }),
+                ),
+            }
+        }
         "/mcp/me" => {
             let (id, email) = user(&token(&h)).unwrap_or((0, ""));
             jr(
@@ -672,11 +696,6 @@ fn bridge_cmd(
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))?;
-    let var = match engine {
-        "codex" => "CODEX_BIN",
-        "opencode" => "OPENCODE_BIN",
-        _ => "CLAUDE_BIN",
-    };
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_pes-bridge"));
     cmd.args(args);
     // 이 컴퓨터의 진짜 업데이터 · launchctl 을 부르지 않게(시험이 정한 것만)
@@ -691,7 +710,10 @@ fn bridge_cmd(
         .env_remove("XDG_CONFIG_HOME")
         .env("PES_BASE", &e.base)
         .env("PATH", path)
-        .env(var, &ai)
+        // 세 AI 모두 가짜로 — 모델 목록 읽기(models.rs)가 이 컴퓨터의 진짜 AI 를 띄우지 않게. 라운드 꼴은 FAKE_ENGINE 이 정한다
+        .env("CLAUDE_BIN", &ai)
+        .env("CODEX_BIN", &ai)
+        .env("OPENCODE_BIN", &ai)
         .env("FAKE_ENGINE", engine)
         .env("FAKE_AI_OLD", if old { "1" } else { "0" })
         .env("FAKE_AI_LOG", &e.log)
@@ -1076,6 +1098,8 @@ async fn full_round(engine: &str) -> R<()> {
         "/mcp/evidence",
         "/mcp/bridge-log",
         "/mcp/tool-keys",
+        // 모델 목록 올리기(U7) — 화면의 고르기 목록, 크레딧과 상관없다
+        "/mcp/models",
         "/page.html",
         "/att.pdf",
     ];
@@ -2407,4 +2431,98 @@ async fn update_required_without_updater_only_logs() -> R<()> {
     );
     assert_eq!(ev.pointer("/detail/min"), Some(&json!(MIN_VER)));
     Ok(())
+}
+
+/// 모델 목록 올리기(U7) — Node 브리지 sendModels 와 같은 꼴: 붙을 때 POST /mcp/models {list, def, ready}, Bearer 키 · JSON.
+/// 기대 값은 가짜 AI(tests/fake/fake-ai.mjs)가 내는 목록에서 Node modelCatalog 의 거르기를 손으로 적용한 것이다
+#[tokio::test(flavor = "multi_thread")]
+async fn models_upload_like_node() -> R<()> {
+    let e = fake_pes_with("claude-code", |f| f.no_round = true).await?;
+    let h = e.home.path();
+    std::fs::create_dir_all(h.join(".claude"))?;
+    std::fs::write(
+        h.join(".claude/settings.json"),
+        r#"{"model":"opus","env":{}}"#,
+    )?;
+    std::fs::create_dir_all(h.join(".codex"))?;
+    std::fs::write(h.join(".codex/config.toml"), "# 시험\nmodel = \"gpt-b\"\n")?;
+    std::fs::create_dir_all(h.join(".config/opencode"))?;
+    std::fs::write(
+        h.join(".config/opencode/opencode.json"),
+        r#"{"model":"anthropic/opus"}"#,
+    )?;
+    let mut child = spawn_bridge(&e, "claude-code", false, false)?;
+    let ok = wait_for(&e.st, 60, |f| !f.models.is_empty()).await;
+    let _ = child.kill().await;
+    assert!(ok, "모델 목록을 올리지 않았어요");
+    let f = lock(&e.st);
+    let got = f.models.first().ok_or("모델 목록")?;
+    assert_eq!(
+        got.pointer("/headers/authorization"),
+        Some(&json!(format!("Bearer {KEY}")))
+    );
+    assert_eq!(
+        got.pointer("/headers/content-type"),
+        Some(&json!("application/json"))
+    );
+    assert!(
+        got.pointer("/headers/user-agent")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.starts_with("pes-bridge/")),
+        "{got}"
+    );
+    assert_eq!(
+        got.get("body"),
+        Some(&json!({
+            "list": {
+                "claude-code": [{ "id": "opus", "name": "Opus", "note": "가장 깊게", "efforts": ["low", "high"] }],
+                "codex": [
+                    { "id": "gpt-a", "name": "A", "note": "a 모델", "efforts": [], "effort": "" },
+                    { "id": "gpt-b", "name": "B", "note": "b 모델", "efforts": ["low", "high"], "effort": "high" }
+                ],
+                "opencode": [
+                    { "id": "opencode/kimi-k3", "name": "", "note": "" },
+                    { "id": "anthropic/opus", "name": "", "note": "" }
+                ]
+            },
+            "def": { "claude-code": "opus", "codex": "gpt-b", "opencode": "anthropic/opus" },
+            "ready": { "claude-code": true, "codex": true, "opencode": true }
+        }))
+    );
+    Ok(())
+}
+
+/// 모델 목록 올리기가 실패해도(4xx · 5xx) 일을 멈추지 않는다 — 로그에 남기고 채팅에 답한다
+async fn models_fail_keeps_working(status: u16) -> R<()> {
+    let e = fake_pes_with("claude-code", |f| {
+        f.no_round = true;
+        f.chat_on = true;
+        f.models_status = status;
+    })
+    .await?;
+    let out = e.home.path().join("bridge-out.log");
+    let mut child = spawn_bridge_logged(&e, &out)?;
+    let ok = wait_for(&e.st, 60, |f| !f.models.is_empty() && !f.answers.is_empty()).await;
+    // 로그 줄이 파일에 닿을 틈
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alive = child.try_wait()?.is_none();
+    let _ = child.kill().await;
+    let log = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(ok, "{status}: 모델 목록 시도 · 채팅 답이 없어요\n{log}");
+    assert!(alive, "{status}: 브리지가 멈췄어요\n{log}");
+    assert!(
+        log.contains(&format!("모델 목록을 올리지 못했어요(HTTP {status})")),
+        "{status}: 실패 로그가 없어요\n{log}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_upload_4xx_only_logs() -> R<()> {
+    models_fail_keeps_working(400).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_upload_5xx_only_logs() -> R<()> {
+    models_fail_keeps_working(503).await
 }

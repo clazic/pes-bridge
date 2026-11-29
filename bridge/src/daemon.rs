@@ -39,6 +39,8 @@ pub struct Shared {
     pub ready: Arc<Ready>,
     /// 판이 낮을 때 업데이터에 「지금 확인」 부탁(컴퓨터에 하나 — 계정마다 따로 부르지 않게)
     pub updater: Arc<Updater>,
+    /// 이 컴퓨터의 모델 목록(POST /mcp/models) — 계정들이 함께 쓴다(50분 동안 다시 읽지 않는다)
+    pub models: Arc<crate::models::Cache>,
 }
 
 /// 일을 시작할 「바쁨」 표 — 업데이터가 drain(교체 준비) 중이면 풀릴 때까지 5초마다 다시 본다(일은 버리지 않고 미룬다).
@@ -270,6 +272,26 @@ async fn polish_lane(b: Arc<Bridge>, mut rx: mpsc::Receiver<String>, ctrl: Arc<C
     }
 }
 
+/// 모델 목록 올리기 — 붙을 때(quiet false) · 한 시간마다(quiet true). 한 번에 하나, 실패는 로그만(models.rs)
+async fn models_lane(
+    b: Arc<Bridge>,
+    mut rx: mpsc::Receiver<bool>,
+    cache: Arc<crate::models::Cache>,
+) {
+    let cwd = if b.paths.conf.is_dir() {
+        b.paths.conf.as_path()
+    } else {
+        b.paths.home.as_path()
+    };
+    while let Some(mut quiet) = rx.recv().await {
+        // 몰린 것은 한 번으로 — 하나라도 붙음이면 결과를 알린다
+        while let Ok(q) = rx.try_recv() {
+            quiet &= q;
+        }
+        crate::models::upload(&b.pes, &cache, &b.paths.home, cwd, quiet).await;
+    }
+}
+
 /// 계정 하나 — 컴퓨터 확인 → 알림 연결 → 갈래 셋. 이 작업을 멈추면(계정 떼기) 안의 작업도 모두 멈춘다(JoinSet)
 async fn account_main(sh: Arc<Shared>, acc: Account) {
     let id = acc.id.to_string();
@@ -294,6 +316,22 @@ async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
     let (rtx, rrx) = mpsc::channel::<String>(64);
     let (ctx, crx) = mpsc::channel::<String>(64);
     let (ptx, prx) = mpsc::channel::<String>(64);
+    let (mtx, mrx) = mpsc::channel::<bool>(8);
+    // clone: Arc — 모델 목록 갈래가 일꾼 · 컴퓨터에 하나인 목록을 함께 쓴다
+    set.spawn(models_lane(Arc::clone(&b), mrx, Arc::clone(&sh.models)));
+    // 한 시간마다 조용히 다시 올린다(붙어 있지 않아도 — Node modelTick 과 같다)
+    // clone: 보내는 쪽 — 시계 작업이 자기 몫으로 갖는다
+    let hourly = mtx.clone();
+    set.spawn(async move {
+        let mut t = tokio::time::interval(crate::models::EVERY);
+        t.tick().await;
+        loop {
+            t.tick().await;
+            if hourly.send(true).await.is_err() {
+                return;
+            }
+        }
+    });
     // clone: Arc · 보내는 쪽 — 갈래마다 같은 일꾼 · 셈을 함께 쓴다
     set.spawn(round_lane(
         Arc::clone(&b),
@@ -324,9 +362,10 @@ async fn account_inner(sh: Arc<Shared>, acc: Account) -> Result<()> {
     while let Some(w) = rx.recv().await {
         // 갈래가 밀려 가득 찼으면(64) 이번 알림은 버린다 — 이미 확인이 줄에 있다
         let _ = match w {
-            Work::Round(s) => rtx.try_send(s),
-            Work::Chat(s) => ctx.try_send(s),
-            Work::Polish(s) => ptx.try_send(s),
+            Work::Round(s) => rtx.try_send(s).map_err(|_| ()),
+            Work::Chat(s) => ctx.try_send(s).map_err(|_| ()),
+            Work::Polish(s) => ptx.try_send(s).map_err(|_| ()),
+            Work::Models => mtx.try_send(false).map_err(|_| ()),
         };
     }
     Ok(())

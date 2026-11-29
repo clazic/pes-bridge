@@ -17,6 +17,45 @@ if (argv.includes('--help')) {
   console.log(h); process.exit(0)
 }
 
+// 모델 목록 읽기(브리지 models.rs) — FAKE_ENGINE 과 상관없이 인자 꼴로 안다. 모델은 부르지 않는다. FAKE_AI_LOG 에는 적지 않는다(라운드 시험의 run 수를 흐리지 않게)
+//   Claude Code: -p --setting-sources '' --input-format stream-json … 에 control_request(initialize) → control_response 의 models · account
+//   Codex: debug models(JSON) · login status, OpenCode: models(한 줄에 하나) · auth list
+const has = (a) => argv.includes(a)
+if (argv[0] === 'debug' && argv[1] === 'models') {
+  console.log(JSON.stringify({ models: [
+    { slug: 'gpt-b', display_name: 'B', description: 'b 모델', visibility: 'list', priority: 2, supported_reasoning_levels: [{ effort: 'low' }, 'high', 'BAD!'], default_reasoning_level: 'high' },
+    { slug: 'gpt-a', display_name: 'A', description: 'a 모델', visibility: 'list', priority: 1 },
+    { slug: 'hidden-one', display_name: 'H', visibility: 'hide', priority: 0 },
+  ] }))
+  process.exit(0)
+}
+if (argv[0] === 'login' && argv[1] === 'status') { console.error(env.FAKE_CODEX_LOGIN || 'Logged in using ChatGPT'); process.exit(0) }
+if (argv[0] === 'models' && argv.length === 1) { console.log('opencode/kimi-k3\n  anthropic/opus  \nbad line!\n'); process.exit(0) }
+if (argv[0] === 'auth' && argv[1] === 'list') { console.log('1 credentials\n  anthropic oauth'); process.exit(0) }
+if (has('-p') && has('--setting-sources') && has('--input-format')) {
+  let buf = ''
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', (d) => {
+    buf += d
+    for (let i; (i = buf.indexOf('\n')) >= 0;) {
+      const l = buf.slice(0, i); buf = buf.slice(i + 1)
+      let m; try { m = JSON.parse(l) } catch { continue }
+      if (m?.type !== 'control_request' || m?.request?.subtype !== 'initialize') continue
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init' }) + '\n')
+      process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {
+        models: [
+          { value: 'default', displayName: 'Default', description: '추천' },
+          { value: 'opus', displayName: 'Opus', description: '가장 깊게', supportedEffortLevels: ['low', 'high', 'BAD!'] },
+          { value: 'bad id!', displayName: '나쁜 이름' },
+        ],
+        ...(env.FAKE_CLAUDE_NO_ACCOUNT === '1' ? {} : { account: { email: 'me@example.com' } }),
+      } } }) + '\n')
+    }
+  })
+  // 브리지가 표준 입력을 닫거나 끝낼 때까지 기다린다(진짜 Claude Code 처럼)
+  process.stdin.on('end', () => process.exit(0))
+  await new Promise(() => {}) // 아래(라운드 · 채팅)로 가지 않는다 — 표준 입력이 닫히면 위에서 끝난다
+}
 const prompt = readFileSync(0, 'utf8')
 const val = (flag) => { const i = argv.indexOf(flag); return i >= 0 ? argv[i + 1] : undefined }
 const cs = argv.flatMap((a, i) => (a === '-c' ? [argv[i + 1]] : []))
