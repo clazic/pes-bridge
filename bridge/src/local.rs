@@ -376,8 +376,8 @@ impl Capped {
     }
 }
 
-fn kill_logged(grp: &Group, what: &str) {
-    if let Err(e) = grp.kill() {
+async fn kill_logged(grp: &Group, what: &str) {
+    if let Err(e) = grp.kill().await {
         line(&format!("{what}: {e}"));
     }
 }
@@ -421,7 +421,7 @@ async fn run_capped(
         let ((out, over, e1), (err, _, e2)) =
             tokio::join!(read_cap(so, RAW_MAX), read_cap(se, 1 << 20));
         if over {
-            kill_logged(&grp, "출력이 너무 큰 명령을 끝내지 못했어요");
+            kill_logged(&grp, "출력이 너무 큰 명령을 끝내지 못했어요").await;
         }
         let code = child.wait().await.ok().and_then(|s| s.code());
         Capped {
@@ -436,7 +436,7 @@ async fn run_capped(
     match tokio::time::timeout(Duration::from_secs(secs), all).await {
         Ok(c) => c,
         Err(_) => {
-            kill_logged(&grp, "멈춘 명령을 끝내지 못했어요");
+            kill_logged(&grp, "멈춘 명령을 끝내지 못했어요").await;
             Capped {
                 timed_out: true,
                 ..Capped::default()

@@ -287,6 +287,9 @@ async fn undrain(State(c): State<Arc<Control>>, h: HeaderMap) -> Response {
     Json(json!({"ok": true})).into_response()
 }
 
+/// exit 답을 보낸 뒤 끝내라고 알리기까지
+const EXIT_AFTER: Duration = Duration::from_millis(300);
+
 async fn exit(State(c): State<Arc<Control>>, h: HeaderMap) -> Response {
     if !authed(&c, &h) {
         return deny();
@@ -298,8 +301,15 @@ async fn exit(State(c): State<Arc<Control>>, h: HeaderMap) -> Response {
         )
             .into_response();
     }
-    c.exit_flag.store(true, Ordering::SeqCst);
-    c.exit.notify_waiters();
+    // 답을 먼저 보내고 조금 뒤에 끝내라고 알린다 — 바로 알리면 브리지가 답을 보내기 전에 끝나
+    // 업데이터가 답 대신 RST(Windows os error 10054)를 받는다(FIX-bridge-win-2, d 첫 실행 exit_while_waiting_for_computer)
+    // clone: Arc — 답과 따로 도는 알림 작업이 같은 제어 상태를 쓴다
+    let c2 = Arc::clone(&c);
+    tokio::spawn(async move {
+        tokio::time::sleep(EXIT_AFTER).await;
+        c2.exit_flag.store(true, Ordering::SeqCst);
+        c2.exit.notify_waiters();
+    });
     Json(json!({"ok": true})).into_response()
 }
 

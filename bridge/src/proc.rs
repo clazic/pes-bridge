@@ -45,7 +45,12 @@ pub fn kill_tree(pid: u32) -> Result<(), String> {
 /// Windows: taskkill /T 는 부모를 따라 내려가므로, 가운데 프로세스(셸)가 먼저 끝나 부모가 없어진 손자를 놓친다(win-d-0001 진단).
 /// 그래서 띄운 바로 뒤 작업 묶음(Job Object)에 넣는다 — 손자는 묶음을 이어받고, 끝낼 때 묶음 안 프로세스를 모두 끝낸다.
 /// 묶음은 「닫힐 때 끝내기」를 켜지 않는다(정상으로 끝난 뒤 남겨 둔 브라우저 같은 것을 닫지 않게 — 유닉스와 같게).
-/// 남는 틈: 띄운 뒤 묶음에 넣기까지(마이크로초) 그 프로세스가 띄운 자식은 묶음 밖이다 — 그 자식도 taskkill /T 로 끝낸다
+/// 남는 틈: 띄운 뒤 묶음에 넣기까지(마이크로초) 그 프로세스가 띄운 자식은 묶음 밖이다 — 그 자식도 taskkill /T 로 끝낸다.
+/// 묶음은 빠져나가기(breakaway)를 허락하지 않는다 — CREATE_BREAKAWAY_FROM_JOB 으로 자식을 띄우는 도구는 그 띄우기가 실패할 수 있다.
+/// 목록을 읽은 뒤 끝내기 전에 새로 뜬 프로세스는 다음 되풀이에서 끝낸다(kill)
+#[cfg(windows)]
+const KILL_ROUNDS: usize = 5;
+
 pub struct Group {
     pid: Option<u32>,
     #[cfg(windows)]
@@ -87,49 +92,57 @@ impl Group {
         }
     }
 
-    /// 묶음 전체를 끝낸다. 실패하면 까닭을 돌려준다(부른 쪽이 로그에 남긴다)
-    pub fn kill(&self) -> Result<(), String> {
+    /// 묶음 전체를 끝낸다. 다 끝내지 못하면 까닭을 돌려준다(부른 쪽이 로그에 남긴다 — 멈춘 일은 이미 실패로 끝나므로
+    /// 넘어가면 안 되는 실패는 아니다. 다만 Ok 로 숨기지 않는다, FIX-bridge-win-2 2)
+    pub async fn kill(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let mut ids: Vec<String> = Vec::new();
-            if let Some(j) = &self.job {
-                match j.query_process_id_list() {
-                    Ok(v) => ids.extend(v.iter().map(|p| p.to_string())),
-                    Err(e) => {
-                        crate::log::line(&format!("작업 묶음의 프로세스 목록을 읽지 못했어요: {e}"))
-                    }
-                }
-            }
-            // 뿌리부터 부모를 따라 — 묶음에 넣기 전에 뜬 자식까지
+            // 뿌리부터 부모를 따라 — 묶음에 넣기 전(띄운 바로 뒤 틈)에 뜬 자식까지. 실패는 아래 묶음 확인이 가린다
             let tree = self.pid.map(kill_tree);
-            let root = self.pid.map(|r| r.to_string());
-            let rest: Vec<String> = ids
-                .into_iter()
-                .filter(|p| Some(p.as_str()) != root.as_deref())
-                .collect();
-            let left = if rest.is_empty() {
-                Ok(())
-            } else {
+            let Some(j) = &self.job else {
+                return match tree {
+                    Some(r) => r,
+                    None => Err("프로세스 번호를 몰라 묶음째 끝내지 못했어요".to_string()),
+                };
+            };
+            // 묶음 목록을 다시 읽어 빌 때까지(목록을 읽은 뒤 · 끝내기 전에 새로 뜬 프로세스는 다음 되풀이에서) 몇 번 끝낸다.
+            // 끝낸 프로세스는 묶음 목록에서 빠진다. taskkill 의 끝 코드(이미 끝난 번호면 실패)보다 목록이 비었는지로 본다
+            let mut last = String::new();
+            for _ in 0..KILL_ROUNDS {
+                let ids = match j.query_process_id_list() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last = format!("작업 묶음의 프로세스 목록을 읽지 못했어요: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                let ids: Vec<String> = ids.iter().map(|p| p.to_string()).collect();
                 let mut a: Vec<&str> = Vec::new();
-                for p in &rest {
+                for p in &ids {
                     a.push("/PID");
                     a.push(p);
                 }
                 a.push("/F");
-                std::process::Command::new("taskkill")
-                    .args(&a)
-                    .output()
-                    .map_err(|e| format!("taskkill 을 돌리지 못했어요: {e}"))
-                    .map(|_| ())
-            };
-            match (tree, left) {
-                (Some(Err(e)), _) if self.job.is_none() => Err(e),
-                (None, _) if self.job.is_none() => {
-                    Err("프로세스 번호를 몰라 묶음째 끝내지 못했어요".to_string())
-                }
-                (_, Err(e)) => Err(e),
-                _ => Ok(()),
+                last = match std::process::Command::new("taskkill").args(&a).output() {
+                    Ok(o) if o.status.success() => {
+                        format!("작업 묶음에 프로세스가 남아 있어요({})", ids.join(", "))
+                    }
+                    Ok(o) => format!(
+                        "작업 묶음의 프로세스({})를 끝내지 못했어요: {}",
+                        ids.join(", "),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                    Err(e) => format!("taskkill 을 돌리지 못했어요: {e}"),
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
+            Err(format!(
+                "{KILL_ROUNDS}번 끝내 봤지만 다 끝나지 않았어요 — {last}"
+            ))
         }
         #[cfg(not(windows))]
         {
@@ -232,7 +245,7 @@ mod tests {
         let grp = super::Group::attach(&child);
         let pid = read_pid(&pidf)?;
         assert!(alive(&node, &pid)?, "손자 {pid} 가 떠 있어야 해요");
-        grp.kill()?;
+        grp.kill().await?;
         let _ = child.wait().await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!alive(&node, &pid)?, "손자 프로세스 {pid} 가 살아 있어요");

@@ -216,7 +216,7 @@ pub async fn run(job: &Job<'_>, pes: Arc<Pes>, slugs: &[String], limits: &Limits
                     } else { None };
                     if let Some(w) = why {
                         line(&format!("{} {w} — 끝내요", job.label));
-                        if let Err(e) = grp.kill() {
+                        if let Err(e) = grp.kill().await {
                             line(&format!("{} {e}", job.label));
                         }
                         if let Err(e) = child.start_kill() {

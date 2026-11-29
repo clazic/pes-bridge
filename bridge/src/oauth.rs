@@ -52,11 +52,12 @@ const WRONG_HTML: &str = "<meta charset=\"utf-8\"><p style=\"font:16px sans-seri
 
 const DONE_HTML: &str = "<meta charset=\"utf-8\"><p style=\"font:16px sans-serif;margin:40px\">PES 브리지를 연결했어요. 이 창은 닫아도 돼요.</p>";
 
-/// 답을 다 쓴 뒤 닫기 — 보내기 쪽을 닫고(FIN) 받는 쪽이 닫을 때까지(최대 2초) 기다린 뒤 놓는다.
-/// 답을 쓰자마자 놓으면 Windows 는 가끔(수백 번에 한 번) 연결을 RST(os error 10054)로 끊어 브라우저가 답을 받지 못한다(win-d-0001 진단)
+/// 답을 다 쓴 뒤 닫기 — 이쪽이 먼저 닫지 않고(FIN 을 먼저 보내지 않고) 받는 쪽이 닫을 때까지(최대 2초) 기다린 뒤 놓는다.
+/// 답에 「connection: close」를 붙였으니 브라우저 · HTTP 클라이언트는 답을 다 읽고 닫는다.
+/// 이쪽이 먼저 닫으면 Windows 에서 가끔 받는 쪽이 RST(os error 10054)를 받아 답을 잃는다 — d 에서 1000번씩 4갈래 동시에:
+/// 답 쓰고 바로 놓기 6/1500(혼자), 보내기 쪽 닫기(shutdown) 뒤 기다리기 22/4000, 먼저 닫지 않고 기다리기 0/4000(win-d-0001 · FIX-bridge-win-2 1)
 async fn close_gently(s: &mut tokio::net::TcpStream) {
     let _ = s.flush().await;
-    let _ = s.shutdown().await;
     let mut sink = [0u8; 1024];
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(n) = s.read(&mut sink).await {

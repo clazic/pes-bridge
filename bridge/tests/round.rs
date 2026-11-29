@@ -2238,7 +2238,7 @@ async fn update_required_at_computer_asks_updater() -> R<()> {
     let tries = lock(&e.st).live_tries;
     let _ = child.kill().await;
     assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
-    assert_eq!(lines_of(&fu.calls), vec![fu.want.clone()]);
+    assert_eq!(lines_of(&fu.calls), vec![fu.want.as_str()]);
     assert!(log.contains(MIN_MSG), "PES 의 안내를 로그에 남겨요: {log}");
     assert!(logged, "PES 작업 로그(bridge_update_required)에도 남겨요");
     assert_eq!(tries, 0, "판이 낮으면 알림에 붙지 않아요");
@@ -2281,7 +2281,7 @@ async fn update_required_in_pending_work_asks_once() -> R<()> {
     assert!(seen, "갈래 셋이 pending_work 를 봐요");
     assert_eq!(
         lines_of(&fu.calls),
-        vec![fu.want.clone()],
+        vec![fu.want.as_str()],
         "같은 까닭으로는 한 번만 부탁해요"
     );
     assert_eq!(
@@ -2313,9 +2313,14 @@ async fn update_required_at_live_asks_updater_and_backs_off() -> R<()> {
     let tries = lock(&e.st).live_tries;
     let _ = child.kill().await;
     assert!(asked, "업데이터에 지금 확인을 부탁해요: {log}");
-    assert_eq!(lines_of(&fu.calls), vec![fu.want.clone()]);
+    assert_eq!(lines_of(&fu.calls), vec![fu.want.as_str()]);
     assert!(log.contains(MIN_MSG), "PES 의 안내를 로그에 남겨요: {log}");
-    assert_eq!(tries, 1, "판이 낮으면 10분 뒤에 다시 붙어요: {log}");
+    // 1번이 맞다. 다만 Windows 에서는 가짜 PES(axum)가 403 뒤 먼저 닫아 첫 손잡기가 드물게 RST(os error 10054)로
+    // 끊길 수 있다 — 그때 브리지는 닿지 않음으로 보고 1초 뒤 한 번 더 붙어 403 을 받는다(2번). 예전 고장(1 · 2 · 4초마다 다시)은 8초에 4번 이상
+    assert!(
+        (1..=2).contains(&tries),
+        "판이 낮으면 10분 뒤에 다시 붙어요({tries}번): {log}"
+    );
     Ok(())
 }
 
