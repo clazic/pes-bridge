@@ -1,5 +1,11 @@
 /target/
 target/
 # 업데이트 서명 비밀 키는 저장소에 두지 않는다(티켓 24, 설계 6-4) — 저장소 밖(사용자 폴더 · 오프라인 저장 장치)에 둔다
+# 비밀 키 파일은 minisign -G 가 만드는 .key(기본 이름 minisign.key)다
 *.key
 minisign.key
+# *.minisign 은 minisign 이 만드는 이름이 아니다 — 비밀 키를 이 확장자로 잘못 저장한 경우를 대비한 덧막이(서명 파일 .minisig 는 막지 않는다)
+*.minisign
+# 목록 파일 · 서명 · 이름 바꾼 실행 파일은 릴리스에만 올린다(scripts/make-manifest.sh 의 출력)
+/manifest.json
+/manifest.json.minisig

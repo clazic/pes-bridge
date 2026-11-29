@@ -124,12 +124,28 @@ bridge/                         pes-bridge(Rust) — 계정 · 알림 · 라운�
 bridge/PES-API.md               브리지가 PES 서버에 바라는 길
 bridge/tests/                   가짜 PES · 가짜 AI · 가짜 조사 도구로 실제 실행 파일을 띄우는 시험
 install.sh · install.ps1        원클릭 설치(macOS · Windows)
+scripts/                        release-check.sh(배포 빌드 검사) · make-manifest.sh(목록 파일) · sign-manifest.sh(서명 감싸기)
+docs/RELEASE.md                 릴리스 차례(키 · 꼬리표 · 목록 · 서명 · 공개)
 uninstall.sh · uninstall.ps1    끄기 · 지우기
 setup/bootstrap.sh              macOS 실행 환경 준비(Node · Python · AI)
 setup/tools.sh · tools.ps1      조사 도구 설치 · 키 등록 · 상태
 pes-scripts/                    clazic/pes 의 scripts/ 를 그대로 옮긴 것(Windows 기본 도구 설치에 bootstrap.ps1 을 쓴다)
 .github/workflows/              sync-pes-scripts · test-install(빌드 · 시험 · macOS · Windows 설치 시험)
 ```
+
+## 릴리스
+
+차례 전체는 [docs/RELEASE.md](docs/RELEASE.md). 산출물을 받은 뒤:
+
+```sh
+gh run download <run> -R clazic/pes-bridge -D ~/pes-release/0.1.0        # release build 산출물 3묶음
+sh scripts/make-manifest.sh 0.1.0 ~/pes-release/0.1.0 > ~/pes-release/0.1.0/manifest.json
+```
+
+- `make-manifest.sh` 는 실행 파일 6개를 `pes-bridge-<판>-<플랫폼>` · `pes-bridge-update-<판>-<플랫폼>`(Windows 는 `.exe`) 이름으로 `<폴더>/upload` 에 복사하고, 그 SHA-256 · 크기로 manifest.json 을 표준 출력에 쓴다. 판 꼴이 틀리거나 Cargo 판과 다르거나 파일이 빠지면 아무것도 쓰지 않고 이유를 알리고 멈춘다.
+- 서명은 사람이 한다(키는 저장소 밖):
+  `sh scripts/sign-manifest.sh ~/.minisign/pes-bridge.key ~/.minisign/pes-bridge.pub ~/pes-release/0.1.0/manifest.json`
+  — 안에서 `minisign -S … -t "pes-bridge 0.1.0 stable"` 뒤 `minisign -V` 로 확인한다.
 
 ## 개발
 
