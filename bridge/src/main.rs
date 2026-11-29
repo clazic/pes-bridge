@@ -20,6 +20,7 @@ mod html;
 mod live;
 mod local;
 mod log;
+mod models;
 mod oauth;
 mod paths;
 mod pes;
@@ -373,6 +374,7 @@ async fn real_main() -> Result<ExitCode> {
         host: device::host_facts().await,
         ready: ready::Ready::new(ctrl),
         updater: Arc::new(updater::Updater::new()),
+        models: Arc::new(models::Cache::default()),
     });
     let r = daemon::run(sh).await;
     if served && let Some(l) = &layout {

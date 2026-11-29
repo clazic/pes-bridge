@@ -21,6 +21,8 @@ pub enum Work {
     Round(String),
     Chat(String),
     Polish(String),
+    /// 모델 목록 올리기(붙을 때 — Node 브리지 ws.onopen 의 sendModels)
+    Models,
 }
 
 /// 알림의 stage 글 → 일 갈래(내 자료 다듬기는 None)
@@ -110,6 +112,7 @@ async fn once(pes: &Pes, machine: &str, tx: &Sender<Work>, ready: &Ready) -> Res
         Work::Round("붙음 · 밀린 일 확인".to_string()),
         Work::Chat("붙음 · 밀린 채팅".to_string()),
         Work::Polish("붙음 · 밀린 다듬기".to_string()),
+        Work::Models,
     ] {
         let _ = tx.send(w).await;
     }

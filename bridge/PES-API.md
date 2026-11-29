@@ -88,6 +88,7 @@ PC AI 라운드는 크레딧을 쓰지 않는다. 브리지는 크레딧 · 결�
 - `POST /mcp/tool-usage` — 몸통 `{ts, nonce, u, sig}`, `u` = `{"kosis": [{id, calls, errors, limited}]}`, `sig` 는 `"pes-tool-usage\n<ts>\n<nonce>\n<u>"` 서명.
 - MCP 도구: 채팅 `pending_work`(chats) · `answer_chat` · `get_chat_file` · `get_project` · `list_items` · `get_item` · `update_item` · `get_skill` · `my_docs_search` · `law_notice_*`, 다듬기 `get_polish` · `submit_polish`.
 - `/mcp/beat` 의 `kind` 는 `round` · `chat` · `polish`.
+- `POST /mcp/models`(Bearer 연결 토큰, 서명 없음) — 몸통 `{list: {AI: [{id, name, note, efforts, effort?}]}, def: {AI: 기본 모델}, ready: {AI: true|false}}`, AI 는 `claude-code` · `codex` · `opencode`. 알림에 붙을 때마다와 한 시간마다(`bridge/src/models.rs`). 읽은 모델이 없으면 보내지 않는다. 실패(4xx · 5xx · 끊김)는 로그만 — 일은 그대로 한다. 서버는 AI 마다 300줄 · 이름 60자 · 설명 120자로 자르고, 이번에 없는 AI 는 앞서 올린 목록을 둔다(pes-web `src/mcp.ts` `mcpModels`, `src/extpolicy.ts` `cleanCatalog`).
 
 ## 6. 작업 로그에 더할 값(티켓 23)
 
