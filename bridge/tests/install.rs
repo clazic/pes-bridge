@@ -1,5 +1,5 @@
 //! 설치 스크립트 시험 — macOS install.sh 는 시험 모드(PES_BRIDGE_TEST)로 실제로 돌리고(가짜 HOME),
-//! Windows install.ps1 은 이 Mac 에 PowerShell 이 없어 글로만 확인한다.
+//! Windows install.ps1 은 글로 확인하고, Windows 에서는 3단계(AI)를 떼어 가짜 설치기로 실제로 돌린다.
 use std::path::{Path, PathBuf};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -38,6 +38,115 @@ fn ps1_old_copy_list_has_bridge() -> R<()> {
         .find(|l| l.contains("foreach ($f in @(\"worker\""))
         .ok_or("옛 파일 목록 줄이 없어요")?;
     assert!(l.contains("\"bridge\""), "{l}");
+    Ok(())
+}
+
+/// (FIX-bridge-ci-1) install.ps1: 없는 명령의 결과에서 .Source 를 바로 읽지 않는다 — 엄격 모드(Set-StrictMode)가 켜져 있으면
+/// $null.Source 가 PropertyNotFoundStrict 로 설치를 멈춘다(CI 첫 실행, 공식 Claude 설치기가 엄격 모드를 켠 채 남김)
+#[test]
+fn ps1_does_not_read_source_of_missing_command() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("install.ps1"))?;
+    let bad: Vec<&str> = s
+        .lines()
+        .filter(|l| l.contains("Select-Object -First 1).Source"))
+        .collect();
+    assert!(bad.is_empty(), "Find-Exe 로: {bad:?}");
+    Ok(())
+}
+
+/// (FIX-bridge-ci-1) install.ps1: 바깥 설치기(공식 Claude 설치기)는 자식 PowerShell 로 돌린다 —
+/// 같은 범위에서 irm | iex 로 돌리면 그 설치기의 Set-StrictMode · $ErrorActionPreference = "Stop" · exit 가 이 설치에 남는다
+#[test]
+fn ps1_runs_outside_installer_in_child_powershell() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("install.ps1"))?;
+    let inline: Vec<&str> = s
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| l.contains("claude.ai/install.ps1"))
+        .filter(|l| !l.contains("-Command"))
+        .filter(|l| l.contains("Invoke-Expression") || l.contains("| iex"))
+        .collect();
+    assert!(inline.is_empty(), "자식 PowerShell 로: {inline:?}");
+    assert!(
+        !s.lines().any(|l| l.contains("Set-StrictMode -Off")),
+        "엄격 모드를 덮어 끄지 않고 (가)(나)로 푼다"
+    );
+    Ok(())
+}
+
+/// (FIX-bridge-ci-1) Windows: install.ps1 3단계(AI)를 떼어 CI 와 같은 꼴로 돌린다 — Claude 없음 → 가짜 공식 설치기
+/// (Set-StrictMode -Version Latest · $ErrorActionPreference = "Stop" 를 걸고 claude 를 놓음) → codex · opencode 없음.
+/// 진짜 설치기 · 진짜 npm 은 부르지 않는다(Invoke-RestMethod 는 가짜 설치기를 돌려주는 함수로 가리고, PATH 는 시험 폴더 · 시스템만)
+#[cfg(windows)]
+#[test]
+fn ps1_step3_survives_strict_outside_installer() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("install.ps1"))?;
+    let a = s.find("# >>> step3").ok_or("step3 시작 표시가 없어요")?;
+    let b = s.find("# <<< step3").ok_or("step3 끝 표시가 없어요")?;
+    let block = s.get(a..b).ok_or("step3 자르기")?;
+    let find_exe = s
+        .lines()
+        .find(|l| l.starts_with("function Find-Exe"))
+        .unwrap_or_default();
+    let d = tempfile::tempdir()?;
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin)?;
+    // 가짜 npm: 아무것도 깔지 않는다(진짜 npm install -g 를 막음)
+    std::fs::write(bin.join("npm.cmd"), "@exit /b 0\r\n")?;
+    let fake = d.path().join("fake-claude-install.ps1");
+    std::fs::write(
+        &fake,
+        format!(
+            "Set-StrictMode -Version Latest\r\n$ErrorActionPreference = \"Stop\"\r\nSet-Content -Path '{}' -Value '@echo 9.9.9 (Claude Code)'\r\n",
+            bin.join("claude.cmd").display()
+        ),
+    )?;
+    let harness = format!(
+        "$ErrorActionPreference = \"Continue\"\r\n\
+         $Test = $true; $Interactive = $false; $PsExe = (Get-Process -Id $PID).Path\r\n\
+         function Step($n, $t) {{ Write-Host \"[$n] $t\" }}\r\n\
+         function Ok($t) {{ Write-Host \"  OK  $t\" }}\r\n\
+         function Warn($t) {{ Write-Host \"  !!  $t\" }}\r\n\
+         function Fail($t) {{ Write-Host \"  XX  $t\" }}\r\n\
+         function Stop-Install {{ exit 1 }}\r\n\
+         function Start-OldBridge {{ }}\r\n\
+         function Refresh-Path {{ }}\r\n\
+         function Invoke-RestMethod {{ Get-Content -Raw $env:PES_BRIDGE_CLAUDE_INSTALLER }}\r\n\
+         {find_exe}\r\n\
+         & {{\r\n{block}\r\nWrite-Host \"STEP3-DONE\"\r\n}}\r\n"
+    );
+    let h = d.path().join("harness.ps1");
+    // UTF-8 BOM — Windows PowerShell 5.1 이 한글을 바르게 읽게
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(harness.as_bytes());
+    std::fs::write(&h, bytes)?;
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let path = format!(
+        "{};{sys}\\System32;{sys};{sys}\\System32\\WindowsPowerShell\\v1.0",
+        bin.display()
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&h)
+        .env("Path", &path)
+        .env("PES_BRIDGE_TEST", "1")
+        .env("PES_BRIDGE_CLAUDE_INSTALLER", &fake)
+        .output()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!text.contains("PropertyNotFound"), "{text}");
+    assert!(
+        text.contains("STEP3-DONE"),
+        "3단계를 지나지 못했어요: {text}"
+    );
+    assert!(
+        text.contains("9.9.9"),
+        "가짜 설치기가 놓은 claude 를 찾아요: {text}"
+    );
+    assert!(out.status.success(), "{text}");
     Ok(())
 }
 

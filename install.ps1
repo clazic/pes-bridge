@@ -17,6 +17,7 @@
 #           PES_BRIDGE_REF(setup\ 을 받을 가지 · 꼬리표, 기본 main — 병합 전 시험 설치 · 되돌리기용. 실행 파일은 늘 최신 릴리스)
 #           PES_BRIDGE_BIN · PES_BRIDGE_UPDATE_BIN(실행 파일을 받지 않고 이 파일을 쓴다 — 시험 · 직접 빌드)
 #           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · 작업 등록을 건너뛴다)
+#           PES_BRIDGE_CLAUDE_INSTALLER(시험 모드만: 공식 Claude 설치기 대신 돌릴 .ps1 — 자식 PowerShell 로)
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -33,6 +34,8 @@ function Step($n, $t) { Write-Host "`n[$n/7] $t" -ForegroundColor Cyan }
 function Ok($t) { Write-Host "  OK  $t" -ForegroundColor Green }
 function Warn($t) { Write-Host "  !!  $t" -ForegroundColor Yellow }
 function Fail($t) { Write-Host "  XX  $t" -ForegroundColor Red }
+# 실행 파일 찾기 — 없으면 $null. Get-Command 결과를 받은 뒤에만 .Source 를 읽는다(엄격 모드에서 $null.Source 는 오류, FIX-bridge-ci-1)
+function Find-Exe($n) { $c = Get-Command $n -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.Source } else { $null } }
 function Stop-Install { if ($PSCommandPath) { exit 1 } }  # irm | iex 로 돌면 창을 닫지 않게 return 만
 function Refresh-Path {
   $m = [Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -159,17 +162,22 @@ if (-not (Node-Ok)) {
     if (Node-Ok) { Ok "INSTALLED node $(& node --version) ($nd)" }
   } catch { Fail "Node.js 를 받지 못했어요: $($_.Exception.Message)" }
 }
-$Node = (Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+$Node = Find-Exe node
 if (-not $Node -or -not (Node-Ok)) { Fail "Node.js 26 이상이 필요해요 — https://nodejs.org 에서 설치한 뒤 새 PowerShell 창에서 다시 실행해 주세요"; Start-OldBridge; Stop-Install; return }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Warn "Git 이 없어요 — Claude Code 가 Git Bash 를 써요. https://git-scm.com/download/win 에서 설치해 주세요" }
 
 Step 3 "AI (Claude Code · Codex · OpenCode)"
-$Claude = (Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+# >>> step3 — 시험(bridge/tests/install.rs, Windows)이 이 사이를 떼어 가짜 설치기 · 빈 PATH 로 돌린다
+$Claude = Find-Exe claude
 if (-not $Claude) {
   Warn "Claude Code 가 없어 공식 설치기로 받아요 (https://claude.ai/install.ps1)"
-  try { Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression } catch { Fail "Claude Code 설치 실패: $($_.Exception.Message)" }
+  # 자식 PowerShell 로 — 같은 범위에서 irm | iex 로 돌리면 공식 설치기의 Set-StrictMode -Version Latest · $ErrorActionPreference = "Stop" · exit 가
+  # 이 설치에 남는다(CI 첫 실행: 3단계 codex 찾기에서 PropertyNotFoundStrict 로 멈춤, FIX-bridge-ci-1). 시험 모드는 PES_BRIDGE_CLAUDE_INSTALLER(가짜 설치기 파일)를 쓸 수 있다
+  if ($Test -and $env:PES_BRIDGE_CLAUDE_INSTALLER) { & $PsExe -NoProfile -ExecutionPolicy Bypass -File $env:PES_BRIDGE_CLAUDE_INSTALLER }
+  else { & $PsExe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex" }
+  if ($LASTEXITCODE -ne 0) { Fail "Claude Code 설치기가 실패로 끝났어요(끝 코드 $LASTEXITCODE)" }
   Refresh-Path
-  $Claude = (Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  $Claude = Find-Exe claude
 }
 if (-not $Claude) { Fail "claude 를 찾지 못했어요 — 새 PowerShell 창에서 다시 실행해 주세요"; if (-not $Test) { Start-OldBridge; Stop-Install; return } }
 else {
@@ -182,15 +190,16 @@ else {
 
 # Codex · OpenCode — PES 「외부 AI」에서 쓸 AI로 고르면 이것으로 일한다. 없으면 npm 전역(%APPDATA%\npm)으로 받는다
 foreach ($e in @(@{ n = "codex"; pkg = "@openai/codex"; login = "codex login" }, @{ n = "opencode"; pkg = "opencode-ai"; login = "opencode auth login" })) {
-  $b = (Get-Command $e.n -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  $b = Find-Exe $e.n
   if ($b) { Ok "$($e.n) $(& $b --version 2>$null | Select-Object -First 1)"; continue }
-  $npm = (Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  $npm = Find-Exe npm
   if (-not $npm) { Warn "$($e.n): npm 이 없어 받지 못했어요"; continue }
   Warn "$($e.n) 가 없어 받아요 (npm install -g $($e.pkg))"
   & $npm install -g $e.pkg 2>&1 | Out-Null
   Refresh-Path
   if (Get-Command $e.n -ErrorAction SilentlyContinue) { Ok "INSTALLED $($e.n) — 이 AI로 일하려면 PowerShell 에서 한 번 로그인해 주세요: $($e.login)" } else { Fail "$($e.n) 설치하지 못했어요 — npm install -g $($e.pkg)" }
 }
+# <<< step3
 
 Step 4 "조사 도구 (kosis · vworld · sgis · korean-law · kordoc)"
 & $PsExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Setup "tools.ps1") install | ForEach-Object { Show "$_" }
