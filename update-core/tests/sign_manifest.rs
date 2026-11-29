@@ -222,3 +222,74 @@ fn stops_on_manifest_without_stable_channel() -> TestResult {
     assert_stops(&o, "stable");
     Ok(())
 }
+
+#[test]
+fn public_key_only_counts_inside_production_keys_array() -> TestResult {
+    let e = Env::new()?;
+    // 키 글자가 주석 · 다른 상수에만 있고 PRODUCTION_KEYS 배열은 비어 있음 → 거절
+    std::fs::write(
+        e.p("trust.rs"),
+        format!(
+            "/// 예: &[\"{PUB_B64}\"]\npub const PRODUCTION_KEYS: &[&str] = &[];\nconst OTHER: &str = \"{PUB_B64}\";\n"
+        ),
+    )?;
+    let a = e.default_args();
+    let o = e.run(&refs(&a), true, &[])?;
+    assert_stops(&o, "PRODUCTION_KEYS");
+    assert!(!e.p("log").exists());
+    // 여러 줄 배열 안이면 받는다
+    std::fs::write(
+        e.p("trust.rs"),
+        format!(
+            "pub const PRODUCTION_KEYS: &[&str] = &[\n    \"RWQother\",\n    \"{PUB_B64}\",\n];\n"
+        ),
+    )?;
+    let o = e.run(&refs(&a), true, &[])?;
+    assert!(
+        o.status.success(),
+        "실패: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn refuses_secret_key_in_git_dir_or_behind_symlink() -> TestResult {
+    let e = Env::new()?;
+    let g = e.p("other-repo");
+    std::fs::create_dir_all(&g)?;
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&g)
+        .env("HOME", e.p("home"))
+        .status()?;
+    // .git 폴더 안(작업 폴더가 아니어도 저장소 안)
+    let in_git = g.join(".git/k.key");
+    std::fs::write(&in_git, "placeholder\n")?;
+    let a = [
+        in_git.clone(),
+        e.p("keys/pes-bridge.pub"),
+        e.p("manifest.json"),
+    ];
+    let o = e.run(&refs(&a), true, &[])?;
+    assert_stops(&o, "git");
+    // 저장소 밖의 심볼릭 링크가 저장소 안 파일을 가리킴
+    let target = g.join("real.key");
+    std::fs::write(&target, "placeholder\n")?;
+    let link = e.p("keys/link.key");
+    std::os::unix::fs::symlink(&target, &link)?;
+    let a = [link, e.p("keys/pes-bridge.pub"), e.p("manifest.json")];
+    let o = e.run(&refs(&a), true, &[])?;
+    assert_stops(&o, "git");
+    // 저장소 밖을 가리키는 링크는 된다
+    let ok_link = e.p("keys/ok-link.key");
+    std::os::unix::fs::symlink(e.p("keys/pes-bridge.key"), &ok_link)?;
+    let a = [ok_link, e.p("keys/pes-bridge.pub"), e.p("manifest.json")];
+    let o = e.run(&refs(&a), true, &[])?;
+    assert!(
+        o.status.success(),
+        "실패: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    Ok(())
+}

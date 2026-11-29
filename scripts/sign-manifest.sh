@@ -39,14 +39,27 @@ chan=$(sed -n 's/^  "channel": "\([^"]*\)",*$/\1/p' "$man" | head -n 1)
 comment="pes-bridge $ver $chan"
 
 # 비밀 키 경로: 저장소 안이면 거절(커밋 · 복사 사고를 막는다). 파일 내용은 보지 않는다
-kdir=$(cd "$(dirname "$key")" 2>/dev/null && pwd -P) || die "비밀 키 폴더가 없어요: $key"
+# 심볼릭 링크는 끝까지 풀어 실제 파일 자리로 본다(저장소 밖 링크가 저장소 안 파일을 가리키는 경우)
+real=$key
+hops=0
+while [ -L "$real" ]; do
+  hops=$((hops + 1))
+  [ "$hops" -le 40 ] || die "비밀 키 심볼릭 링크가 너무 깊어요: $key"
+  l=$(readlink "$real") || die "비밀 키 심볼릭 링크를 읽지 못했어요: $real"
+  case "$l" in
+    /*) real=$l ;;
+    *) real=$(dirname "$real")/$l ;;
+  esac
+done
+kdir=$(cd "$(dirname "$real")" 2>/dev/null && pwd -P) || die "비밀 키 폴더가 없어요: $real"
 case "$kdir/" in
   "$root"/*) die "비밀 키가 이 저장소 안에 있어요($kdir) — 저장소 밖(예: ~/.minisign)으로 옮기세요" ;;
 esac
-if command -v git >/dev/null 2>&1 && git -C "$kdir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  die "비밀 키가 git 작업 폴더 안에 있어요($kdir) — 저장소가 아닌 곳으로 옮기세요"
+# --git-dir 는 작업 폴더 안과 .git 폴더 안 둘 다에서 답한다(--is-inside-work-tree 는 .git 안에서 false)
+if command -v git >/dev/null 2>&1 && git -C "$kdir" rev-parse --git-dir >/dev/null 2>&1; then
+  die "비밀 키가 git 저장소(작업 폴더 또는 .git) 안에 있어요($kdir) — 저장소가 아닌 곳으로 옮기세요"
 fi
-[ -f "$key" ] || die "비밀 키 파일이 없어요: $key"
+[ -f "$real" ] || die "비밀 키 파일이 없어요: $key"
 
 # 공개 키가 실행 파일에 박힌 키인지(PRODUCTION_KEYS — 운영 키 · 다음 키 둘 중 하나)
 [ -f "$pub" ] || die "공개 키 파일이 없어요: $pub"
@@ -57,7 +70,10 @@ case "$pk" in
 esac
 case "$pk" in *[!A-Za-z0-9+/=]*) die "공개 키 꼴이 아니에요: $pub" ;; esac
 [ -f "$trust" ] || die "PRODUCTION_KEYS 파일이 없어요: $trust"
-grep -F "\"$pk\"" "$trust" >/dev/null 2>&1 ||
+# PRODUCTION_KEYS 배열 안(선언 줄부터 첫 「];」까지)만 본다 — 주석 · 다른 상수의 같은 글자는 치지 않는다.
+# 배열 안의 주석 줄(// 로 시작)은 뺀다. 줄 끝 주석은 자르지 않는다(base64 키에 // 가 들어갈 수 있다)
+keys=$(awk '/^[[:space:]]*pub const PRODUCTION_KEYS/ { on = 1 } on && !/^[[:space:]]*\/\// { print } on && /\];/ { exit }' "$trust")
+printf '%s\n' "$keys" | grep -F "\"$pk\"" >/dev/null 2>&1 ||
   die "이 공개 키가 PRODUCTION_KEYS($trust)에 없어요 — 박히지 않은 키의 서명은 업데이터가 믿지 않아요. docs/RELEASE.md (나) 를 먼저 하세요"
 
 sig="$man.minisig"

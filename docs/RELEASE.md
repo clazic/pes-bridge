@@ -5,9 +5,11 @@
 - 「판」은 모두 **브리지 판**(`bridge/Cargo.toml` 의 semver, 브리지 · 업데이터 같은 판)이다.
 - **[승인]** 이 붙은 단계는 바깥에 쓰거나 사용자에게 닿는 일이라 단계마다 따로 승인을 받고 사람이 한다.
 - 서명 키는 **두 개**다: 운영 키(평소 서명) + 다음 키(운영 키를 잃거나 샜을 때 넘어갈 키). 두 공개 키를 첫 판부터 실행 파일에 박는다.
-- 비밀 키는 저장소 · m1 · 클라우드 동기화 폴더에 두지 않는다. 저장소는 `.gitignore`(`*.key` · `minisign.key` · `*.minisign`)와 시험 `repo_no_secret_key`(`update/tests/update.rs`, CI 의 `cargo test` 에서 돎 — 비밀 키 파일 첫 줄 꼴이 저장소 파일에 있으면 실패)로 막는다.
+- 비밀 키는 저장소 · m1 · 클라우드 동기화 폴더에 두지 않는다. 저장소는 두 겹으로 막는다: `.gitignore` 가 비밀 키 파일 이름(`minisign -G` 가 만드는 `*.key` · 기본 이름 `minisign.key`, 덧막이로 잘못 붙인 확장자 `*.minisign`)을 빼고, 이름과 상관없이 시험 `repo_no_secret_key`(`update/tests/update.rs`, CI 의 `cargo test` 에서 돎)가 비밀 키 파일 첫 줄 꼴이 저장소 파일에 있으면 실패한다. 서명 파일 `.minisig` 는 비밀이 아니라 막지 않는다.
 
-## (가) 키 만들기 — 사람이, 저장소 밖에서, 한 번
+## (가) 키 만들기 — [승인 · 사람] 저장소 밖에서, 한 번
+
+ADR 0010 대로 키 만들기는 사람이 직접 하는 단계다. 에이전트는 키를 만들거나 키 파일을 열지 않고, 공개 키 둘째 줄 두 개만 받는다.
 
 ```sh
 brew install minisign
@@ -66,12 +68,13 @@ sh scripts/sign-manifest.sh ~/.minisign/pes-bridge.key ~/.minisign/pes-bridge.pu
 
 `sign-manifest.sh`:
 - `minisign -S -s <비밀 키> -m manifest.json -x manifest.json.minisig -t "pes-bridge <판> stable"` 를 부르고 `minisign -V -p <공개 키>` 로 확인, 서명의 셋째 줄(믿을 수 있는 주석)까지 본다. 실패하면 서명 파일을 지운다.
-- 거절: minisign 없음(`brew install minisign` 안내), 비밀 키가 이 저장소나 다른 git 작업 폴더 안, 공개 키가 `PRODUCTION_KEYS` 에 없음, 목록의 channel 이 stable 이 아님.
+- 거절: minisign 없음(`brew install minisign` 안내), 비밀 키가 이 저장소 안 · 다른 git 작업 폴더 안 · 어떤 저장소의 `.git` 폴더 안(심볼릭 링크는 끝까지 풀어 실제 자리로 봄), 공개 키가 `update-core/src/trust.rs` 의 `PRODUCTION_KEYS` 배열 안에 없음(주석 · 다른 상수에 같은 글자가 있어도 치지 않음), 목록의 channel 이 stable 이 아님.
 - 이 스크립트는 비밀 키 파일을 열지 않는다(경로만 minisign 에 넘김).
 - **다음 키로 서명하는 길**(운영 키를 잃거나 샜을 때): 오프라인 장치를 꽂고 `sh scripts/sign-manifest.sh /Volumes/<오프라인2>/pes-bridge-next.key /Volumes/<오프라인2>/pes-bridge-next.pub manifest.json`. 이 판은 반드시 **판을 올려** 내고, 같은 판에서 `PRODUCTION_KEYS` 를 「다음 키 + 새로 만든 다음 키」로 바꾼다. 샜을 때는 최소 브리지 판(PES 서버 `MIN_BRIDGE_VERSION`)도 그 판으로 올린다 — [승인 · 배포].
 - 서명한 뒤 `manifest.json` 을 한 글자도 고치지 않는다(고치면 다시 서명).
 
 리허설(공개 전, 권함): 맥 배포 빌드의 `pes-bridge-update` 를 임시 폴더로 돌린다 — `PES_UPDATE_HOME=<임시> PES_UPDATE_URL=http://127.0.0.1:<포트>/manifest.json`. 목록 · 서명 · 실행 파일을 그 로컬 서버에서 주고 로그에 서명 확인 통과가 남는지 본다(minisign 기본 서명 꼴이 업데이터와 맞는지 여기서 처음 확인된다).
+- 리허설에서 볼 것: 진짜 minisign 의 기본 서명이 **미리 해시한 꼴**인지 — 업데이터가 `verify(.., false)` 로 옛 꼴을 받지 않으므로, 서명 확인 통과가 로그에 남으면 맞는 것이다. 옛 꼴이면 업데이터가 「서명 실패」로 거부한다(그때는 공개하지 않고 서명 명령을 고친다).
 
 ## (마) 릴리스 올리기 · 공개 — [승인 · 바깥 쓰기]
 
@@ -83,6 +86,7 @@ gh release create v0.1.0 -R clazic/pes-bridge --draft --verify-tag --title "pes-
 gh release edit v0.1.0 -R clazic/pes-bridge --draft=false --latest
 ```
 
+- `notes.md` 는 릴리스 담당(사람, 또는 주 대화가 초안을 써 사람이 확인)이 `~/pes-release/<판>/notes.md` 에 손으로 쓴다: 바뀐 점 몇 줄 + 설치 명령 두 줄(맥 · Windows) + 서명 확인용 공개 키 두 줄. 저장소에는 커밋하지 않는다.
 - pre-release 로 올리지 않는다 — 설치기(`install.sh` · `install.ps1`)와 업데이터가 `releases/latest/download/manifest.json` 을 본다.
 - 확인: `curl -fsSIL https://github.com/clazic/pes-bridge/releases/latest/download/manifest.json` 이 200, `curl -fsSL …/manifest.json.minisig | sed -n 3p` 이 `trusted comment: pes-bridge 0.1.0 stable`.
 
@@ -93,6 +97,8 @@ main 병합 전이라 설치 스크립트 · `setup/` 은 꼬리표에서 받는
 - macOS: `curl -fsSL https://raw.githubusercontent.com/clazic/pes-bridge/v0.1.0/install.sh | PES_BRIDGE_REF=v0.1.0 zsh`
 - Windows: `$env:PES_BRIDGE_REF='v0.1.0'; irm https://raw.githubusercontent.com/clazic/pes-bridge/v0.1.0/install.ps1 | iex`
 - 볼 것: 판 `rust-0.1.0`, 예전 계정이 `pes-bridge --list` 에 모두, PES 「내 컴퓨터」 붙어 있음, 조사 · 채팅 · 다듬기, 옛 Node 판이 꺼짐, 30분 뒤 업데이터 로그 「새 판 없음」, Gatekeeper · Defender · SmartScreen 경고.
+- Windows 에서 더 볼 것: `claude.cmd` 로 부를 때 빈 인자 `--setting-sources ""` 가 빈 값 그대로 넘어가는지(`.cmd` 를 거치며 빈 인자가 사라지면 Claude 가 다음 인자를 값으로 읽는다).
+- 맥 · Windows 공통: (라) 리허설에서 본 서명 꼴(미리 해시)이 실제 릴리스에서도 업데이터 로그에 「서명 확인」 통과로 남는지.
 
 ## (사) Node 마지막 판 안내 — [승인 · main 쓰기]
 

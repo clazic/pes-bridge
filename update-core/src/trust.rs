@@ -160,6 +160,8 @@ mod production_keys_tests {
         }
         assert!(Trust::production().is_ok());
         let mut uniq: Vec<&&str> = PRODUCTION_KEYS.iter().collect();
+        // dedup 은 이웃한 것만 지우므로 먼저 줄 세운다(키가 셋 이상이 되어도 겹침을 잡게)
+        uniq.sort();
         uniq.dedup();
         assert_eq!(
             uniq.len(),
