@@ -13,7 +13,7 @@
 # 환경변수: PES_TARGET=desktop|cli (기본 auto), PES_REPO (기본 clazic/pes), PES_SKIP_KEYS=1 (키 화면 건너뛰기), PES_NO_UPGRADE=1 (업그레이드 안 함)
 #   시험·CI 용 이음매: PES_INSTALL_MIRROR=<폴더> (네트워크·git clone 대신 이 폴더가 저장소 — bootstrap 과 %USERPROFILE%\.pes\src 의 원본),
 #   PES_INSTALL_PATH_ONLY=1 (PATH 를 부른 쪽이 준 그대로 쓴다), PES_SKIP_TOOLS=1 (4단계 조사 도구 설치·업그레이드를 건너뜀),
-#   PES_INSTALL_CLAUDE_INSTALLER=<.ps1> (PES_INSTALL_MIRROR 가 있을 때만: 공식 Claude Code 설치기 대신 이 파일을 자식 PowerShell 로 돌린다)
+#   PES_INSTALL_CLAUDE_INSTALLER=<.ps1> (PES_INSTALL_MIRROR 가 있을 때만: 2단계 자식 PowerShell 이 공식 Claude Code 설치기를 내려받는 대신 이 파일을 읽어 돌린다)
 
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
@@ -74,6 +74,7 @@ function Find-DesktopClaude {
 }
 $Target = if ($env:PES_TARGET) { $env:PES_TARGET.ToLower() } else { "auto" }
 $Claude = $null
+$installerFailed = $null
 if ($Target -ne "desktop") { $cmd = Get-Command claude -ErrorAction SilentlyContinue; if ($cmd) { $Claude = $cmd.Source } }
 if (-not $Claude -and $Target -ne "cli") {
   $Claude = Find-DesktopClaude
@@ -95,18 +96,30 @@ if (-not $Claude -and $Target -eq "desktop") {
 if (-not $Claude -and $Target -ne "desktop") {
   Warn "claude 를 찾지 못해 Claude Code CLI 를 공식 설치 스크립트로 설치합니다 (https://claude.ai/install.ps1)"
   # 자식 PowerShell 로 돌리고 끝 코드를 본다. 같은 범위에서 irm | iex 로 돌리면 공식 설치기 머리의 Set-StrictMode -Version Latest ·
-  # $ErrorActionPreference = "Stop" 가 이 설치의 나머지와 사용자 창에 남고, 설치기가 실패로 부르는 exit 가 창까지 닫는다(pes-bridge FIX-bridge-ci-1 과 같은 버그).
-  if ($env:PES_INSTALL_MIRROR -and $env:PES_INSTALL_CLAUDE_INSTALLER) { & $psExe -NoProfile -ExecutionPolicy Bypass -File $env:PES_INSTALL_CLAUDE_INSTALLER }
-  else { & $psExe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex" }
-  if ($LASTEXITCODE -ne 0) { Fail "Claude Code CLI 설치기가 실패로 끝났습니다 (끝 코드 $LASTEXITCODE)" }
+  # $ErrorActionPreference = "Stop" 가 이 설치의 나머지와 사용자 창에 남고, 설치기가 실패로 부르는 exit 가 창까지 닫는다(pes-bridge 의 install.ps1 에도 있던 버그).
+  # -Command 글은 작은따옴표 글자 그대로 잇는다 — 이 창에서 $ 가 펼쳐지지 않고, Windows PowerShell 5.1 이 큰따옴표 든 인자를 깨뜨리지도 않는다.
+  # 시험(PES_INSTALL_MIRROR 와 PES_INSTALL_CLAUDE_INSTALLER 가 둘 다 있을 때)에서는 내려받기(irm …)만 가짜 파일 읽기로 바뀌고 자식 · -Command 길은 같다.
+  $fetch = 'irm https://claude.ai/install.ps1'
+  if ($env:PES_INSTALL_MIRROR -and $env:PES_INSTALL_CLAUDE_INSTALLER) { $fetch = "Get-Content -Raw -LiteralPath '" + ($env:PES_INSTALL_CLAUDE_INSTALLER -replace "'", "''") + "'" }
+  $childCmd = '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ' + $fetch + ' | iex'
+  $global:LASTEXITCODE = $null
+  & $psExe -NoProfile -ExecutionPolicy Bypass -Command $childCmd
+  $installerExit = $global:LASTEXITCODE
+  # 자식이 아예 뜨지 못하면 끝 코드가 없다(앞 단계 bootstrap 의 0 으로 읽지 않게 바로 위에서 비웠다).
+  # 공식 설치기는 실패를 $ErrorActionPreference = "Stop" 상태의 Write-Error 로 알려서, 원래 코드가 무엇이든 자식은 대개 끝 코드 1 로 끝난다.
+  # 원래 이유와 코드는 설치기가 위에 빨간 오류 글로 남긴다 — 그래서 안내는 그 글을 가리킨다.
+  if ($null -eq $installerExit) { $installerFailed = "설치기를 시작하지 못함" } elseif ($installerExit -ne 0) { $installerFailed = "끝 코드 $installerExit" }
   Refresh-Path
   $cmd = Get-Command claude -ErrorAction SilentlyContinue; if ($cmd) { $Claude = $cmd.Source }
+  if ($installerFailed -and $Claude) { Warn "Claude Code CLI 설치기가 실패로 끝났지만($installerFailed) claude 를 찾아 이것으로 계속합니다: $Claude" }
 }
 if ($Claude -and -not $env:PES_NO_UPGRADE -and $Claude -notmatch "claude-code") {
   $before = & $Claude --version 2>$null; & $Claude update 2>&1 | Out-Null; $after = & $Claude --version 2>$null
   if ($after -ne $before) { Ok "claude 업그레이드: $before → $after" }
 }
-if ($Claude) { Ok "claude $(& $Claude --version 2>$null)" } elseif ($Target -ne "desktop") { Fail "claude 를 찾지 못함 — 새 PowerShell 창에서 다시 실행하세요"; Stop-Install; return }
+if ($Claude) { Ok "claude $(& $Claude --version 2>$null)" }
+elseif ($installerFailed) { Fail "Claude Code CLI 설치기가 실패로 끝났습니다 ($installerFailed) — 원인은 위의 오류 글을 보세요(인터넷 연결 등). 고친 뒤 이 설치를 다시 실행하세요"; Stop-Install; return }
+elseif ($Target -ne "desktop") { Fail "claude 를 찾지 못함 — 새 PowerShell 창에서 다시 실행하세요"; Stop-Install; return }
 
 # 3. PES 플러그인
 Step 3 "PES 플러그인"
