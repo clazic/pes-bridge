@@ -342,3 +342,149 @@ fn ps1_stops_old_bridge_only_after_download_and_check() -> R<()> {
     );
     Ok(())
 }
+
+/// (p7) 시험 모드는 PES_BRIDGE_TEST 가 꼭 「1」일 때만 켠다 — 끄려고 「0」을 넣었는데 시험 모드가 되면
+/// 로그인 · 키 · 자동 실행 등록을 건너뛴 채 「완료」로 끝난다(PowerShell [bool]"0" 은 $true, sh 의 -n "0" 은 참)
+const TEST_MODE_CASES: [(Option<&str>, bool); 6] = [
+    (Some("1"), true),
+    (Some(""), false),
+    (Some("0"), false),
+    (Some("true"), false),
+    (Some("yes"), false),
+    (None, false),
+];
+
+/// 스크립트에서 시험 모드를 정하는 한 줄(`start` 로 시작) — 꼭 한 줄이어야 한다
+fn test_mode_line<'a>(s: &'a str, start: &str) -> R<&'a str> {
+    let lines: Vec<&str> = s.lines().filter(|l| l.starts_with(start)).collect();
+    match lines.as_slice() {
+        [l] => Ok(l),
+        _ => Err(format!("「{start}」 줄이 하나가 아니에요: {lines:?}").into()),
+    }
+}
+
+/// sh · zsh 에서 시험 모드 줄만 돌려(set -e 그대로) TEST 가 켜졌는지 본다 — 설치 · launchctl 은 부르지 않는다
+#[cfg(unix)]
+fn sh_test_mode(shell: &str, line: &str, value: Option<&str>) -> R<bool> {
+    let mut c = std::process::Command::new(shell);
+    c.arg("-c")
+        .arg(format!("set -e\n{line}\nprintf 'mode=[%s]\\n' \"$TEST\"\n"))
+        .env_remove("PES_BRIDGE_TEST");
+    if let Some(v) = value {
+        c.env("PES_BRIDGE_TEST", v);
+    }
+    let out = c.output()?;
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("{shell} 가 실패했어요({value:?}): {text}").into());
+    }
+    match text.trim() {
+        "mode=[1]" => Ok(true),
+        "mode=[]" => Ok(false),
+        other => Err(format!("알 수 없는 출력({value:?}): {other}").into()),
+    }
+}
+
+/// install.sh(zsh): PES_BRIDGE_TEST 가 「1」일 때만 시험 모드 — 「0」 · 「true」 · 「yes」 · 빈 값 · 없음은 실제 설치
+#[cfg(target_os = "macos")]
+#[test]
+fn sh_install_test_mode_only_when_exactly_one() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("install.sh"))?;
+    let line = test_mode_line(&s, "TEST=")?;
+    for (v, want) in TEST_MODE_CASES {
+        assert_eq!(
+            sh_test_mode("zsh", line, v)?,
+            want,
+            "PES_BRIDGE_TEST={v:?}: {line}"
+        );
+    }
+    Ok(())
+}
+
+/// uninstall.sh(sh): PES_BRIDGE_TEST 가 「1」일 때만 launchctl 을 건너뛴다
+#[cfg(unix)]
+#[test]
+fn sh_uninstall_test_mode_only_when_exactly_one() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("uninstall.sh"))?;
+    let line = test_mode_line(&s, "TEST=")?;
+    for (v, want) in TEST_MODE_CASES {
+        assert_eq!(
+            sh_test_mode("sh", line, v)?,
+            want,
+            "PES_BRIDGE_TEST={v:?}: {line}"
+        );
+    }
+    Ok(())
+}
+
+/// sh 스크립트(글로 확인): $PES_BRIDGE_TEST 값은 시험 모드 줄에서만 읽는다(안내 글 속 이름은 괜찮다) — 다른 곳에서 -n 으로 다시 보지 않는다
+#[test]
+fn sh_reads_test_env_only_in_mode_line() -> R<()> {
+    for f in [
+        "install.sh",
+        "uninstall.sh",
+        "setup/tools.sh",
+        "setup/bootstrap.sh",
+    ] {
+        let s = std::fs::read_to_string(repo().join(f))?;
+        let bad: Vec<&str> = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| l.contains("${PES_BRIDGE_TEST") || l.contains("$PES_BRIDGE_TEST"))
+            .filter(|l| {
+                !(l.starts_with("TEST=; [[ ${PES_BRIDGE_TEST:-} == 1 ]] && TEST=1")
+                    || l.starts_with("TEST=; [ \"${PES_BRIDGE_TEST:-}\" = 1 ] && TEST=1"))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{f}: 꼭 1 일 때만 — {bad:?}");
+    }
+    Ok(())
+}
+
+/// ps1 스크립트(글로 확인 — macOS 에서는 PowerShell 을 돌릴 수 없다): $env:PES_BRIDGE_TEST 는 -eq "1" 로만 읽는다.
+/// [bool]$env:PES_BRIDGE_TEST · if ($env:PES_BRIDGE_TEST) 처럼 값이 있기만 하면 켜는 꼴(「0」도 켜짐)을 막는다
+#[test]
+fn ps1_test_mode_only_when_exactly_one() -> R<()> {
+    for f in ["install.ps1", "uninstall.ps1", "setup/tools.ps1"] {
+        let s = ps1_code(&std::fs::read_to_string(repo().join(f))?);
+        let n = s.matches("$env:PES_BRIDGE_TEST").count();
+        let ok = s.matches("($env:PES_BRIDGE_TEST -eq \"1\")").count();
+        assert_eq!(n, ok, "{f}: $env:PES_BRIDGE_TEST 는 -eq \"1\" 로만 읽어요");
+        assert!(!s.contains("[bool]$env:PES_BRIDGE_TEST"), "{f}");
+    }
+    let s = ps1_code(&std::fs::read_to_string(repo().join("install.ps1"))?);
+    let line = test_mode_line(&s, "$Test = ")?;
+    assert_eq!(
+        line.trim_end(),
+        "$Test = ($env:PES_BRIDGE_TEST -eq \"1\")",
+        "{line}"
+    );
+    Ok(())
+}
+
+/// Windows: install.ps1 의 시험 모드 줄만 PowerShell 로 돌려 본다 — 「1」일 때만 켜진다
+#[cfg(windows)]
+#[test]
+fn ps1_test_mode_line_runs() -> R<()> {
+    let s = std::fs::read_to_string(repo().join("install.ps1"))?;
+    let line = test_mode_line(&s, "$Test = ")?;
+    for (v, want) in TEST_MODE_CASES {
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+            .arg(format!(
+                "{line}\nif ($Test) {{ 'mode=on' }} else {{ 'mode=off' }}"
+            ))
+            .env_remove("PES_BRIDGE_TEST");
+        if let Some(v) = v {
+            c.env("PES_BRIDGE_TEST", v);
+        }
+        let out = c.output()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        let got = text.trim() == "mode=on";
+        assert!(got || text.trim() == "mode=off", "{v:?}: {text}");
+        assert_eq!(got, want, "PES_BRIDGE_TEST={v:?}: {text}");
+    }
+    Ok(())
+}

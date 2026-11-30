@@ -16,7 +16,7 @@
 # 환경변수: PES_BRIDGE_REPO(기본 clazic/pes-bridge) · PES_BRIDGE_SRC(스크립트를 받지 않고 이 폴더를 쓴다 — 시험용)
 #           PES_BRIDGE_REF(setup\ 을 받을 가지 · 꼬리표, 기본 main — 병합 전 시험 설치 · 되돌리기용. 실행 파일은 늘 최신 릴리스)
 #           PES_BRIDGE_BIN · PES_BRIDGE_UPDATE_BIN(실행 파일을 받지 않고 이 파일을 쓴다 — 시험 · 직접 빌드)
-#           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · 작업 등록을 건너뛴다)
+#           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · 작업 등록을 건너뛴다 — 값이 꼭 1 일 때만 시험이다. 0 · true · yes · 빈 값은 실제 설치)
 #           PES_BRIDGE_CLAUDE_INSTALLER(시험 모드만: 공식 Claude 설치기 대신 돌릴 .ps1 — 자식 PowerShell 로)
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
@@ -27,7 +27,7 @@ if ($Ref -notmatch '^[A-Za-z0-9._/-]+$') { Write-Host "PES_BRIDGE_REF 가 맞지
 $Dest = Join-Path $env:USERPROFILE ".pes\bridge"
 $Bin = Join-Path $Dest "bin"
 $Setup = Join-Path $Dest "setup"
-$Test = [bool]$env:PES_BRIDGE_TEST
+$Test = ($env:PES_BRIDGE_TEST -eq "1")  # 꼭 1 일 때만 — [bool]"0" 은 $true 라 끄려고 0 을 넣으면 시험 모드가 됐다
 $Interactive = (-not $Test) -and (-not $env:CI) -and [Environment]::UserInteractive
 $PsExe = (Get-Process -Id $PID).Path
 function Step($n, $t) { Write-Host "`n[$n/7] $t" -ForegroundColor Cyan }

@@ -16,7 +16,7 @@
 # 환경변수: PES_BRIDGE_REPO(기본 clazic/pes-bridge) · PES_BRIDGE_SRC(스크립트를 받지 않고 이 폴더를 쓴다 — 시험용)
 #           PES_BRIDGE_REF(setup/ 을 받을 가지 · 꼬리표, 기본 main — 병합 전 시험 설치 · 되돌리기용. 실행 파일은 늘 최신 릴리스)
 #           PES_BRIDGE_BIN · PES_BRIDGE_UPDATE_BIN(실행 파일을 받지 않고 이 파일을 쓴다 — 시험 · 직접 빌드)
-#           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · launchctl 을 건너뛴다. plist 는 만든다)
+#           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · launchctl 을 건너뛴다. plist 는 만든다 — 값이 꼭 1 일 때만 시험이다. 0 · true · yes · 빈 값은 실제 설치)
 #           PES_BRIDGE_SKIP_RUNTIME=1(시험: 실행 환경 · 조사 도구 설치를 건너뛴다)
 set -e
 [[ "$(uname -s)" == Darwin ]] || { echo "이 스크립트는 macOS 용이에요. Windows 는 install.ps1 을 쓰세요(README 참고)."; exit 1; }
@@ -29,7 +29,7 @@ ULABEL=kr.seliq.pes-bridge-update
 AGENTS="$HOME/Library/LaunchAgents"
 PLIST="$AGENTS/$LABEL.plist"
 UPLIST="$AGENTS/$ULABEL.plist"
-TEST=${PES_BRIDGE_TEST:-}
+TEST=; [[ ${PES_BRIDGE_TEST:-} == 1 ]] && TEST=1 # 시험 모드는 PES_BRIDGE_TEST 가 꼭 1 일 때만(끄려고 0 을 넣었는데 시험 모드가 되면 안 된다)
 SKIP_RT=${PES_BRIDGE_SKIP_RUNTIME:-}
 tty_ok() { [[ -z $TEST ]] && ( : < /dev/tty ) 2>/dev/null; } # 터미널을 실제로 열 수 있을 때만 묻는다(curl | zsh 여도 /dev/tty 로 묻는다)
 case "$(uname -m)" in arm64) PLAT=macos-aarch64 ;; x86_64) PLAT=macos-x86_64 ;; *) echo "지원하지 않는 CPU 예요: $(uname -m)"; exit 1 ;; esac
