@@ -1,4 +1,4 @@
-# 설치 시험 — macOS · Windows 에서 Rust 브리지를 빌드하고, 원클릭 설치를 시험 모드(PES_BRIDGE_TEST=1: 로그인 · 키 · ego lite · 자동 실행 등록 건너뜀)로 돌린다.
+# 설치 시험 — macOS · Windows 에서 Rust 브리지를 빌드하고, 원클릭 설치를 시험 모드(PES_BRIDGE_TEST=1 — 꼭 1 일 때만 시험: 로그인 · 키 · ego lite · 자동 실행 등록 건너뜀)로 돌린다.
 # 브리지 시험(cargo check · clippy · test)도 macOS · Windows 둘 다에서 돈다(릴리스는 만들지 않는다). 릴리스 실행 파일 대신 이 빌드를 PES_BRIDGE_BIN 으로 준다.
 name: test install
 on:
