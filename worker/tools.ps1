@@ -97,6 +97,13 @@ function Relay-Ok($t) {
 
 function Cmd-Install {
   foreach ($t in $Tools) {
+    # humanize: 예전 판(원본 규칙집 references 없음)이면 새 판으로 올린다
+    if ($t -eq "humanize" -and (Have $t) -and -not (Test-Path (Join-Path $env:USERPROFILE ".claude\skills\humanize-korean\references\quick-rules.md"))) {
+      Write-Output "... humanize 새 판으로 올리는 중(원본 규칙집)"
+      Install-One $t
+      Write-Output "INSTALLED humanize 새 판"
+      continue
+    }
     if (Have $t) {
       if (Relay-Ok $t) { Write-Output "OK $t $(Where-Is $t)"; continue }
       Write-Output "... $t 새 판으로 올리는 중(PES 중계)"

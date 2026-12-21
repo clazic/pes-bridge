@@ -64,6 +64,12 @@ relay_ok() {
 
 cmd_install() {
   for t in $TOOLS; do
+    # humanize: 예전 판(원본 규칙집 references 없음)이면 새 판으로 올린다
+    if [ "$t" = humanize ] && have humanize && [ ! -f "$HOME/.claude/skills/humanize-korean/references/quick-rules.md" ]; then
+      echo "... humanize 새 판으로 올리는 중(원본 규칙집)"
+      if install_one humanize >/dev/null 2>&1; then echo "INSTALLED humanize 새 판"; else echo "FAIL humanize 새 판으로 올리지 못했어요"; fi
+      continue
+    fi
     if have "$t"; then
       if relay_ok "$t"; then echo "OK $t $(command -v "$t")"; continue; fi
       echo "... $t 새 판으로 올리는 중(PES 중계)"
