@@ -3,6 +3,7 @@
 #   vworld      clazic/vworld       scripts/install.ps1 -Scope user
 #   sgis        clazic/sgis         scripts/install.ps1
 #   korean-law  clazic/korean-law-mcp  소스를 받아 빌드(npm ci · tsc) → npm 전역 설치
+#   humanize    clazic/pes-humanize-releases  scripts/install.ps1 (릴리스 실행 파일 + 스킬 humanize-korean)
 #   kordoc      chrisryugj/kordoc   npm 패키지 kordoc
 #   ego-browser ego lite 앱 — Windows 는 설치 스크립트가 없어 내려받기 페이지(https://lite.ego.app/)를 연다
 # 사용(PowerShell):
@@ -65,11 +66,12 @@ function Install-One($t) {
         Pop-Location
       } catch { } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
     }
+    "humanize" { Run-Remote @("$Raw/pes-humanize-releases/main/scripts/install.ps1") @() | Out-Null }
     "kordoc" { if (Have npm) { & npm install -g kordoc@latest --no-audit --no-fund --loglevel=error *> $null } }
   }
   Refresh-Path
 }
-$Tools = @("kosis", "vworld", "sgis", "korean-law", "kordoc")
+$Tools = @("kosis", "vworld", "sgis", "korean-law", "kordoc", "humanize")
 
 # ── 키 상태 ──
 function Kosis-N { if (-not (Have kosis)) { return 0 }; @(& kosis config key-list 2>$null | Where-Object { "$_" -match '^\s*\[\d+\]' }).Count }

@@ -4,7 +4,7 @@
 
 PES 프로젝트의 작업 AI를 「외부 AI」로 고르면, 글쓰기·조사·채팅 답을 PES 서버가 아니라 **내 컴퓨터의 Claude Code**가 합니다. 이 프로그램은 컴퓨터에 조용히 떠 있다가 PES에서 일이 생기면 알림을 받아 처리합니다. Claude 앱이나 터미널 창을 열어 둘 필요가 없습니다.
 
-- 조사는 이 컴퓨터의 도구로 합니다: 통계 **kosis**, 공간정보 **vworld**, 통계지리 **sgis**, 법령 **korean-law**, 문서 변환 **kordoc**(HWP·HWPX·PDF·오피스 → Markdown), 브라우저 **ego lite**(자바스크립트로 그리는 원문·첨부 받기)
+- 조사는 이 컴퓨터의 도구로 합니다: 통계 **kosis**, 공간정보 **vworld**, 통계지리 **sgis**, 법령 **korean-law**, 문서 변환 **kordoc**(HWP·HWPX·PDF·오피스 → Markdown), 글 검사 **humanize**(PES 「AI 티 제거」를 켠 프로젝트의 글을 쓴 뒤 검사, im-not-ai 러스트 이식 — [pes-humanize-releases](https://github.com/clazic/pes-humanize-releases)), 브라우저 **ego lite**(자바스크립트로 그리는 원문·첨부 받기)
 - 입법예고(공포 전 개정안 · 국회 발의 법률안)는 korean-law 에 없어서, 이것만 PES 서버 도구 `law_notice_search` · `law_notice_text`(pes MCP)로 찾고 읽습니다 — 라운드와 채팅 모두(2026.11.27-notice)
 - 일하는 동안 PES 화면에 「외부 AI가 일하는 중이에요 · 지금 항목을 읽는 중」처럼 실제 상태가 보입니다. AI 출력이 3분 넘게 끊기면 신호를 멈춰 화면이 「멈춤」으로 바뀌고, 10분 동안 응답이 없거나 한 번 실행이 상한(라운드 2시간 · 채팅 · 다듬기 · 내 자료 다듬기 20분)을 넘으면 그 실행을 끝내고 오류로 알립니다(다음 일이 막히지 않게)
 
@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/clazic/pes-bridge/main/install.ps1 | iex
 | 1. worker 받기 | `~/.pes/bridge` | `%USERPROFILE%\.pes\bridge` |
 | 2. 실행 환경 | Node.js 26+ · Python 3.12 · Claude Code 가 없으면 `~/.pes/runtime` 에 받음(sudo · Homebrew 없이, Node 는 SHA-256 확인) | Git(Git Bash) · Node.js 26+ 가 없으면 winget 으로 설치(`pes-scripts/bootstrap.ps1`) |
 | 3. Claude Code | 없으면 공식 설치기(`claude.ai/install.sh`), 로그인 안 돼 있으면 로그인 창 | 없으면 공식 설치기(`claude.ai/install.ps1`), 로그인 안 돼 있으면 로그인 창 |
-| 4. 조사 도구 | kosis · vworld · sgis · korean-law · kordoc (`worker/tools.sh`) | 같은 도구 (`worker/tools.ps1`) |
+| 4. 조사 도구 | kosis · vworld · sgis · korean-law · kordoc · humanize (`worker/tools.sh`) | 같은 도구 (`worker/tools.ps1`) |
 | 5. 브라우저 ego lite | 없으면 공식 DMG 를 받아 설치하고 앱을 엶 | 설치 스크립트가 없어 내려받기 페이지(lite.ego.app)를 엶 |
 | 6. API 키 | KOSIS → VWorld → SGIS → 법령 LAW_OC 를 하나씩 물음 | 같음 |
 | 7. 자동 실행 | launchd `kr.seliq.pes-bridge` (로그인하면 켜지고, 꺼지면 다시 켬) | 작업 스케줄러 「PES Bridge」 (로그인하면 창 없이 켜지고, 꺼지면 5초 뒤 다시 켬) |
@@ -65,7 +65,7 @@ irm https://raw.githubusercontent.com/clazic/pes-bridge/main/install.ps1 | iex
 |---|---|---|---|
 | Claude Code | `claude -p --restricted` | `--mcp-config`(계정 폴더 `mcp.json`) | 이름으로 묶은 도구만(`--tools` · `--allowedTools`), 내 설정 · 훅 · CLAUDE.md 는 읽지 않음, 파일 읽기는 작업 폴더 · `~/.pes/docs` · 조사 도구 사용법 폴더만 |
 | Codex | `codex exec --json` | `-c mcp_servers.pes.url=…` + 토큰은 환경 변수 `PES_MCP_TOKEN` | 작업 폴더(`~/.pes/work/<계정>`) · `~/.pes/docs` 만 쓰기, 인터넷 허용, 확인 없이(`approval_policy=never`), 사용자 설정 · 규칙 · 훅은 읽지 않음, 홈 폴더 읽기 막음(권한 프로필 — 「안전」 참고) |
-| OpenCode | `opencode run --standalone --format json --auto`(떠 있는 백그라운드 서비스 말고 이 실행만의 서버 — 그래야 계정 설정 · 키를 읽는다) | 계정 폴더 `opencode-round.json` · `opencode-chat.json` · `opencode-polish.json`(`OPENCODE_CONFIG`, 토큰은 `{env:PES_MCP_TOKEN}`, `oauth: false`) | 셸은 조사 도구(kosis · vworld · sgis · korean-law · kordoc · ego-browser)만, 파일 고치기 막음, 작업 폴더 밖 읽기 막음, 내 설정 폴더는 싣지 않음 |
+| OpenCode | `opencode run --standalone --format json --auto`(떠 있는 백그라운드 서비스 말고 이 실행만의 서버 — 그래야 계정 설정 · 키를 읽는다) | 계정 폴더 `opencode-round.json` · `opencode-chat.json` · `opencode-polish.json`(`OPENCODE_CONFIG`, 토큰은 `{env:PES_MCP_TOKEN}`, `oauth: false`) | 셸은 조사 도구(kosis · vworld · sgis · korean-law · kordoc · humanize · ego-browser)만, 파일 고치기 막음, 작업 폴더 밖 읽기 막음, 내 설정 폴더는 싣지 않음 |
 
 설치 스크립트가 Codex(`@openai/codex`) · OpenCode(`opencode-ai`)를 확인하고 없으면 받습니다 — macOS · Linux 는 `~/.pes/runtime`(npm `--prefix`), Windows 는 npm 전역(`%APPDATA%\npm`). 설치 뒤에 지운 경우에도 그 AI를 고른 계정이 일을 받으면 브리지가 다시 받습니다. **처음 한 번 로그인은 사람이 합니다**: `codex login` · `opencode auth login`. 준비 상태는 `node ~/.pes/bridge/worker/worker.mjs --check` 로 봅니다.
 
@@ -129,7 +129,7 @@ node ~/.pes/bridge/worker/worker.mjs --remove a2   # 계정 떼기(번호 또는
   - 중계는 도구마다 정해진 기관 주소로만 보내고, 응답에 키가 섞여 오면 지웁니다. 실행이 끝나면 토큰이 죽고, 로그에 「조사 도구 사용: kosis 키1 12회 …」가 남습니다. 같은 수를 PES 서버에도 올려, PES 「도구」 창의 키마다 「오늘 · 이번 달」 사용량으로 보입니다.
   - 이 컴퓨터의 조사 도구에 따로 넣은 키는 **PES 일에는 쓰지 않습니다.** 터미널에서 `kosis` · `vworld` · `sgis` · `korean-law` 를 직접 쓸 때만 씁니다. (조사 도구가 중계를 모르는 옛 판이면 그 도구는 지금처럼 이 컴퓨터의 키로 돕니다 — 새 판으로 올리세요.)
 - 키 · 토큰은 이 컴퓨터에만 둡니다: PES 연결 토큰 `~/.config/pes-bridge/`(본인만 읽기), 조사 도구 키는 각 도구 설정, LAW_OC 는 `~/.claude/settings.json` 의 `env`.
-- worker 의 Claude Code 는 허용한 도구만 씁니다: PES MCP · 웹 검색/읽기 · 스킬 · 파일 읽기, 그리고 `kosis` · `vworld` · `sgis` · `korean-law` · `kordoc` · `ego-browser` 로 시작하는 명령 하나씩(파이프 · `&&` · `;` 없이).
+- worker 의 Claude Code 는 허용한 도구만 씁니다: PES MCP · 웹 검색/읽기 · 스킬 · 파일 읽기, 그리고 `kosis` · `vworld` · `sgis` · `korean-law` · `kordoc` · `humanize` · `ego-browser` 로 시작하는 명령 하나씩(파이프 · `&&` · `;` 없이).
 - Claude Code 는 `--restricted` 로 돕니다(Claude Code 2.1 의 새 판부터 — 없는 판이면 예전 방식으로 돌고 로그에 업데이트하라고 남깁니다): 내 `~/.claude` 설정 · 훅 · 플러그인 · CLAUDE.md 가 브리지 일에 섞이지 않고, 파일 읽기는 작업 폴더(`~/.pes/work/<계정>`) · `~/.pes/docs` · 조사 도구 사용법 폴더(`~/.claude/skills/kosis` · `vworld` · `sgis` · ego-browser) 안으로만 됩니다. 토큰이 있는 계정 폴더는 읽지 못합니다.
 - 어느 AI든 작업 폴더는 토큰이 없는 빈 폴더(`~/.pes/work/<계정>`)입니다. 법령 값 `LAW_OC` 는 브리지가 `~/.claude/settings.json` 에서 읽어 환경 변수로 넘깁니다(Codex · OpenCode 도 법령 조회가 됩니다).
 - Codex 는 셸 명령을 이름으로 묶지 못합니다(「조사 도구 명령만」은 규칙에 기댑니다). 대신 셸이 닿는 곳을 좁힙니다(macOS · Linux, 권한 프로필이 있는 판): 내 홈 폴더는 읽지 못하고 작업 폴더 · `~/.pes/docs` · 조사 도구 폴더(`~/.kosis` · `~/.sgis` · `~/.vworld` · `~/.local` · `~/.pes/runtime` · 사용법 폴더)만 엽니다. PES 토큰은 셸 환경에서 빼고, 내 규칙(`~/.codex/rules`) · 훅은 싣지 않습니다. 채팅 · 다듬기 갈래는 인터넷도 끕니다. 이 샌드박스 안에서는 ego-browser 가 앱을 찾지 못해 돌지 않습니다. Windows 와 옛 판은 예전 방식(작업 폴더 밖 쓰기만 막힘)입니다.

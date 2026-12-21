@@ -5,6 +5,7 @@
 #   sgis        clazic/sgis         릴리스 실행 파일 + 스킬 (scripts/install.sh)
 #   korean-law  clazic/korean-law-mcp  소스를 받아 빌드(npm ci · tsc) → npm 전역 설치
 # 문서 변환 · 브라우저(clazic 이 아닌 원본):
+#   humanize    clazic/pes-humanize-releases  릴리스 실행 파일(im-not-ai 검사 러스트 이식) + 스킬 humanize-korean
 #   kordoc      chrisryugj/kordoc   npm 패키지 kordoc(그 저장소가 배포) → HWP · HWPX · PDF · 오피스 → Markdown
 #   ego-browser ego lite 앱(lite.ego.app) — macOS 는 공식 DMG 를 받아 설치, Windows 는 설치 파일을 직접 받아야 한다
 # 사용:
@@ -39,12 +40,13 @@ install_one() {
         npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run build --silent && npm pack --silent >/dev/null &&
         npm install -g ./korean-law-mcp-*.tgz --ignore-scripts --no-audit --no-fund --loglevel=error
       ); r=$?; rm -rf "$T"; return $r ;;
+    humanize) curl -fsSL "$RAW/pes-humanize-releases/main/scripts/install.sh" | sh ;;
     kordoc)
       have npm || { echo "npm 이 없어요 — bootstrap.sh 로 Node.js 를 먼저 준비해 주세요"; return 1; }
       npm install -g kordoc@latest --no-audit --no-fund --loglevel=error ;;
   esac
 }
-TOOLS="kosis vworld sgis korean-law kordoc"
+TOOLS="kosis vworld sgis korean-law kordoc humanize"
 
 # PES 중계 모드(RELAY.md)를 아는 판인지 — 닿지 않는 중계 주소와 키 0개를 주면 새 판은 기관을 부르지 않고 「PES 에 … 키가 없어요」로 끝난다.
 # 옛 판이면 PES 에 등록한 키 대신 이 컴퓨터의 키로 돌기 때문에 새 판으로 올린다
