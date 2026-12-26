@@ -14,7 +14,7 @@
 $ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$Repo = if ($env:PES_BRIDGE_REPO) { $env:PES_BRIDGE_REPO } else { "clazic/pes-bridge" }
+$Repo = if ($env:PES_BRIDGE_REPO) { $env:PES_BRIDGE_REPO } else { "clazic/pes-bridge-releases" }
 $Dest = Join-Path $env:USERPROFILE ".pes\bridge"
 $Here = Join-Path $Dest "worker"
 $Test = [bool]$env:PES_BRIDGE_TEST

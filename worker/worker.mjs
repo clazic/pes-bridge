@@ -873,7 +873,7 @@ async function sync() {
 // ── 스스로 업데이트 — 켤 때 · 30분마다 GitHub main 의 최신 커밋을 보고, 깔린 것(.rev)과 다르면 쉬는 중에 받아 덮어쓴 뒤 끝낸다 ──
 // 끝내면 macOS 는 launchd, Windows 는 run.vbs 가 새 코드로 다시 켠다. 받은 판은 덮어쓰기 전에 실제로 한 번 띄워 본다(--version) — 안 뜨면 예전 판 그대로.
 // 끄기: PES_BRIDGE_NO_UPDATE=1. 개발 폴더(.git 이 있는 곳)에서는 하지 않는다. install.sh · install.ps1 이 하는 일(자동 실행 등록 · 실행 환경)은 바꾸지 못한다 — 그때는 설치 명령을 다시.
-const REPO = process.env.PES_BRIDGE_REPO || 'clazic/pes-bridge'
+const REPO = process.env.PES_BRIDGE_REPO || 'clazic/pes-bridge-releases'
 const REF = process.env.PES_BRIDGE_REF || 'main' // 따라갈 가지(시험용)
 const UPDATE_OFF = process.env.PES_BRIDGE_NO_UPDATE === '1' || existsSync(join(ROOT, '.git'))
 const UPDATE_EVERY = 30 * 60_000
