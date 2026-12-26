@@ -14,7 +14,7 @@
 #           PES_BRIDGE_TEST=1(시험: 로그인 · 키 · ego lite · launchd 등록을 건너뛴다)
 set -e
 [[ "$(uname -s)" == Darwin ]] || { echo "이 스크립트는 macOS 용이에요. Windows 는 install.ps1 을 쓰세요(README 참고)."; exit 1; }
-REPO=${PES_BRIDGE_REPO:-clazic/pes-bridge}
+REPO=${PES_BRIDGE_REPO:-clazic/pes-bridge-releases}
 DEST="$HOME/.pes/bridge"
 LABEL=kr.seliq.pes-bridge
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
