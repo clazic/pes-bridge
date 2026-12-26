@@ -94,7 +94,10 @@ Step 3 "AI (Claude Code · Codex · OpenCode)"
 $Claude = (Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $Claude) {
   Warn "Claude Code 가 없어 공식 설치기로 받아요 (https://claude.ai/install.ps1)"
-  try { Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression } catch { Fail "Claude Code 설치 실패: $($_.Exception.Message)" }
+  # 자식 PowerShell 로 — 같은 범위에서 irm | iex 로 돌리면 공식 설치기의 Set-StrictMode -Version Latest · $ErrorActionPreference = "Stop" · exit 가
+  # 이 설치와 사용자 창에 남는다(3단계 codex 찾기에서 PropertyNotFoundStrict 로 멈췄다)
+  & $PsExe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex"
+  if ($LASTEXITCODE -ne 0) { Fail "Claude Code 설치기가 실패로 끝났어요(끝 코드 $LASTEXITCODE)" }
   Refresh-Path
   $Claude = (Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 }
