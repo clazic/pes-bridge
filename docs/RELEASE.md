@@ -69,7 +69,7 @@ done
 sh scripts/release-check.sh "$OUT"/pes-bridge-macos-*/pes-bridge*
 ```
 
-- Intel Mac 것을 Apple Silicon 에서 검사하려면 Rosetta 가 필요하다.
+- Intel Mac 것을 Apple Silicon 에서 검사하려면 Rosetta 가 필요하다(없으면 `release-check.sh` 가 「--build-info 에 답하지 않아요」로 거부한다). 설치: `softwareupdate --install-rosetta`.
 - Windows 것은 Mac 에서 실행할 수 없다. 공개하기 전에 Windows PC 에서 `pes-bridge.exe --build-info` · `pes-bridge-update.exe --build-info` 가 `trust=production` · `production_keys>=1` 인지 본다.
 - CI 는 MSVC 로 만들고 이 길은 GNU(mingw)로 만든다. 처음 이 길로 낼 때는 (바) 시험 PC 설치에서 Windows 를 빠뜨리지 않는다. GNU 빌드에 문제가 있으면 Windows PC 에서 `cargo build --release --locked -p pes-bridge -p pes-bridge-update` 로 만든다.
 - 로컬 빌드로는 `cargo test` 가 Windows 에서 돌지 않는다. Windows PC 에서 따로 돌린다.
