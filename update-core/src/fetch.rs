@@ -11,7 +11,7 @@ pub const MANIFEST_MAX: u64 = 64 * 1024;
 pub const SIG_MAX: u64 = 4 * 1024;
 pub const EXE_MAX: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_URL: &str =
-    "https://github.com/clazic/pes-bridge/releases/latest/download/manifest.json";
+    "https://github.com/clazic/pes-bridge-releases/releases/latest/download/manifest.json";
 
 const HOSTS: &[&str] = &[
     "github.com",

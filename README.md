@@ -14,13 +14,13 @@ PES 프로젝트의 작업 AI를 「외부 AI」로 고르면, 글쓰기·조사
 ### macOS
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/clazic/pes-bridge/main/install.sh | zsh
+curl -fsSL https://raw.githubusercontent.com/clazic/pes-bridge-releases/main/install.sh | zsh
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/clazic/pes-bridge/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/clazic/pes-bridge-releases/main/install.ps1 | iex
 ```
 
 관리자 권한은 필요 없습니다. 다시 실행해도 됩니다 — 없는 것만 설치하고 브리지 실행 파일은 최신판으로 바꿉니다. 예전 Node 판(`worker.mjs`)이 깔려 있으면 지우고, 연결(PES 「허용」 토큰)은 그대로 옮겨 씁니다.
@@ -83,7 +83,7 @@ Codex · OpenCode · korean-law · kordoc 은 Node 로 돌아서, 그 AI를 쓰�
 | 준비 상태 점검 | `~/.pes/bridge/bin/pes-bridge --check` | `& "$env:USERPROFILE\.pes\bridge\bin\pes-bridge.exe" --check` |
 | 밀린 일 한 번 처리 | `pes-bridge [--account a1] --once` | 같음 |
 | API 키 다시 넣기 | `sh ~/.pes/bridge/setup/tools.sh keys` | `powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.pes\bridge\setup\tools.ps1" keys` |
-| 지우기 | `curl -fsSL https://raw.githubusercontent.com/clazic/pes-bridge/main/uninstall.sh \| sh` | `irm https://raw.githubusercontent.com/clazic/pes-bridge/main/uninstall.ps1 \| iex` |
+| 지우기 | `curl -fsSL https://raw.githubusercontent.com/clazic/pes-bridge-releases/main/uninstall.sh \| sh` | `irm https://raw.githubusercontent.com/clazic/pes-bridge-releases/main/uninstall.ps1 \| iex` |
 
 지우기는 자동 실행 등록 · `~/.pes/bridge` · `~/.pes/work` 를 지웁니다. 조사 도구 · API 키 · Node.js · AI 는 그대로, 연결 토큰까지 지우려면 `PES_BRIDGE_PURGE=1`.
 
