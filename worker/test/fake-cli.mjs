@@ -1,11 +1,15 @@
 // 시험용 가짜 claude · codex · npm — node fake-cli.mjs <claude|codex|npm> <설치 정보 JSON> <인자…>
 // 설치 정보: { version, noFlag(도움말에서 뺄 인자), broken(실행이 안 됨), login(false 면 로그아웃), native: {dir, link} }
-// 새 버전의 성질은 PES_FAKE_PLAN(JSON 파일)로 준다: { to, noFlag, broken, login, fail(글 — 설치가 실패로 끝남), same(끝 코드 0 인데 그대로), slow(ms) }
+// 새 버전의 성질은 PES_FAKE_PLAN(JSON 파일)로 준다: { to, noFlag, broken, login, muteHelp(도움말을 못 읽게 할 횟수), fail(글 — 설치가 실패로 끝남), failBack(예전 버전을 다시 까는 것이 실패), same(끝 코드 0 인데 그대로), slow(ms),
+//   lower(npm 이 이 버전을 깐다 — 뒤처진 거울), lostExe(Windows: 쓰던 claude.exe 를 옮겨 놓고 실패), brokenExe(그 자리에 실행되지 않는 새것을 놓음) }
+// 가짜 npm 은 진짜처럼 쓰던 패키지를 먼저 치우고(그 뒤 slow 만큼 걸린다) 새것을 놓는다 — 도중에 끊기면 없는 채로 남는다. 설정은 PES_FAKE_NPMRC(JSON)
 import { spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-const [kind, file, ...a] = process.argv.slice(2)
+import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { codexPut, nativePut, npmPut, PKG } from './put.mjs'
+const [kind, info, ...a] = process.argv.slice(2)
 const read = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return {} } }
+const file = info?.includes('|') ? join(dirname(realpathSync(info.split('|')[0])), info.split('|')[1]) : info // 'script|길': 그 스크립트 자리에서 본 길
 const me = read(file), plan = () => read(process.env.PES_FAKE_PLAN ?? '')
 const out = (s) => process.stdout.write(s + '\n')
 const die = (s, c = 1) => { process.stderr.write(s + '\n'); process.exit(c) }
@@ -21,28 +25,28 @@ async function work() {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms ?? 0))
 const next = (p, v) => ({ version: v, ...(p.noFlag ? { noFlag: p.noFlag } : {}), ...(p.broken ? { broken: true } : {}), ...(p.login === false ? { login: false } : {}) })
-/** 공식 설치기로 깐 꼴 — versions/<버전> 실행 파일 + ~/.local/bin/claude 링크 */
-export function nativePut({ dir, link, state, self, node }, v, info) {
-  mkdirSync(dir, { recursive: true })
-  const f = join(dir, v)
-  writeFileSync(join(state, `${v}.json`), JSON.stringify({ ...info, native: { dir, link, state, self, node } }))
-  writeFileSync(f, `#!/bin/sh\nexec "${node}" "${self}" claude "${join(state, `${v}.json`)}" "$@"\n`); chmodSync(f, 0o755)
-  rmSync(link, { force: true }); symlinkSync(f, link)
-}
 if (process.argv[1].endsWith('fake-cli.mjs')) {
+  if (kind === 'tools') { if (a[0] === 'install') await wait(Number(process.env.PES_FAKE_TOOLS_S ?? 0) * 1000); note({ t: Date.now(), kind: 'tools-end', a }); process.exit(0) }
   if (kind === 'npm') {
     if (a[0] === '--version') { out(process.env.PES_FAKE_NPM ?? '11.20.0'); process.exit(0) }
-    const p = plan(), prefix = a[a.indexOf('--prefix') + 1], spec = a.find((x) => /^@.+@.+$/.test(x) && !x.startsWith('--')), i = spec.lastIndexOf('@'), pkg = spec.slice(0, i), want = spec.slice(i + 1)
-    await wait(p.slow)
-    if (p.fail) die(p.fail)
-    const pj = [join(prefix, 'lib', 'node_modules'), join(prefix, 'node_modules')].map((d) => join(d, ...pkg.split('/'), 'package.json')).find(existsSync)
-    if (/^\d/.test(want)) writeFileSync(pj, JSON.stringify({ version: want }))
-    else if (!p.same) writeFileSync(pj, JSON.stringify(next(p, p.to)))
+    const p = plan(), rc = JSON.parse(process.env.PES_FAKE_NPMRC || '{}'), win = file === 'win'
+    if (a[0] === 'config') { out(a.slice(2).filter((k) => !k.startsWith('-')).map((k) => `${k}=${rc[k] ?? { 'ignore-scripts': false, omit: '', optional: null }[k] ?? ''}`).join('\n')); process.exit(0) }
+    const spec = a.find((x) => /^@.+@.+$/.test(x) && !x.startsWith('--')), i = spec.lastIndexOf('@'), pkg = spec.slice(0, i), want = spec.slice(i + 1), k = Object.keys(PKG).find((x) => PKG[x] === pkg)
+    if (a[0] === 'view') { const v = rc[`view ${pkg}`] ?? { claude: '2.1.358', codex: '0.180.0' }[k]; if (!v) die('npm error code E404'); out(v); process.exit(0) }
+    const prefix = a[a.indexOf('--prefix') + 1], dir = join(prefix, ...(win ? [] : ['lib']), 'node_modules', ...pkg.split('/')), had = existsSync(dir), back = /^\d/.test(want) && want !== p.to && had
+    if (p.fail) { await wait(p.slow); die(p.fail) }
+    if (p.failBack && back) { rmSync(dir, { recursive: true, force: true }); die('npm error network') }
+    if (p.same && had) process.exit(0)
+    rmSync(dir, { recursive: true, force: true }); await wait(p.slow)
+    const ver = p.lower ?? (/^\d/.test(want) ? want : p.to), shell = k === 'claude' && rc['ignore-scripts'] || /optional/.test(rc.omit ?? '')
+    npmPut(prefix, win, k, { ...(back ? { version: want } : next(p, ver)), ...(shell ? { broken: true } : {}) })
     process.exit(0)
   }
   if (me.broken) die('Error: native binary not installed.')
   if (a[0] === '--version') { out(kind === 'claude' ? `${me.version} (Claude Code)` : `codex-cli ${me.version}`); process.exit(0) }
-  const help = (l) => { out(l.filter((x) => x !== me.noFlag).map((x) => `  ${x} <v>   설명`).join('\n')); process.exit(0) }
+  const mute = () => { const p = plan(); if (!(p.muteHelp > 0) || me.version !== p.to) return; writeFileSync(process.env.PES_FAKE_PLAN, JSON.stringify({ ...p, muteHelp: p.muteHelp - 1 })); die('Error: try again') }
+  const help = (l) => { mute()
+    out(l.filter((x) => x !== me.noFlag).map((x) => `  ${x} <v>   설명`).join('\n')); process.exit(0) }
   if (kind === 'claude') {
     if (a[0] === '--help') help(['--print', '--mcp-config', '--strict-mcp-config', '--allowedTools', '--tools', '--add-dir', '--restricted', '--model', '--effort', '--output-format', '--input-format', '--verbose', '--include-partial-messages', '--setting-sources'])
     if (a[0] === 'auth') { out(JSON.stringify({ loggedIn: me.login !== false }, null, 2)); process.exit(0) }
@@ -50,8 +54,10 @@ if (process.argv[1].endsWith('fake-cli.mjs')) {
       const p = plan(); await wait(p.slow)
       if (a[0] === 'install') { nativePut(me.native, a[1], { version: a[1] }); process.exit(0) }
       if (p.fail) die(p.fail)
+      if (p.brokenExe) { renameSync(p.brokenExe, `${p.brokenExe}.old.1700000000000`); writeFileSync(p.brokenExe, 'x'); process.exit(0) }
       if (p.lostExe) { renameSync(p.lostExe, `${p.lostExe}.old.1700000000000`); die('update failed') }
-      if (!p.same) nativePut(me.native, p.to, next(p, p.to))
+      if (!me.native) p.same || writeFileSync(file, JSON.stringify(next(p, p.to))) // Windows 공식 설치
+      else if (!p.same) { nativePut(me.native, p.to, next(p, p.to)); if (p.prune) rmSync(join(me.native.dir, me.version), { force: true }) }
       process.exit(0)
     }
     if (a.includes('--input-format')) {
@@ -71,7 +77,7 @@ if (process.argv[1].endsWith('fake-cli.mjs')) {
       { slug: 'gpt-new', display_name: 'New', description: 'n', visibility: 'list', priority: 1, default_reasoning_level: 'low', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }, { effort: 'persistent' }] },
       { slug: 'gpt-hide', visibility: 'hide', supported_reasoning_levels: [] }] })); process.exit(0)
   }
-  if (a[0] === 'update') { const p = plan(); await wait(p.slow); if (p.fail) die(p.fail); writeFileSync(file, JSON.stringify(next(p, p.to))); process.exit(0) }
+  if (a[0] === 'update') { const p = plan(); await wait(p.slow); if (p.fail) die(p.fail); codexPut(me.native, p.to, next(p, p.to)); if (p.prune) rmSync(dirname(file), { recursive: true, force: true }); process.exit(0) }
   if (a[0] === 'exec') { await work(); out(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } })); process.exit(0) }
   die('?')
 }

@@ -34,7 +34,7 @@ export function splitArgs(line) {
 const einval = (f) => Object.assign(new Error('spawn EINVAL'), { errno: -4071, code: 'EINVAL', syscall: 'spawn', path: f })
 /** [실제로 띄울 파일, 인자]. 셸 없는 .cmd 면 던진다 */
 function resolve(file, args, opts) {
-  if (/powershell(\.exe)?$/i.test(file)) return ['/bin/sh', ['-c', process.env.PES_SIM_PS || ':']]
+  if (/powershell(\.exe)?$/i.test(file)) return ['/bin/sh', ['-c', args.join(' ').includes('Win32.Registry') ? process.env.PES_SIM_REG || 'echo LocalMachine none; echo CurrentUser none' : process.env.PES_SIM_PS || ':']]
   if (/taskkill$/i.test(file)) { const i = args.indexOf('/pid'); return ['/bin/sh', ['-c', `/usr/bin/pkill -9 -P ${Number(args[i + 1])}; kill -9 ${Number(args[i + 1])}`]] }
   if (opts?.shell) { const t = splitArgs([file, ...args].join(' ')); return [t[0], t.slice(1)] }
   if (/\.(cmd|bat)$/i.test(file)) throw einval(file)

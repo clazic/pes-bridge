@@ -10,16 +10,16 @@ jobs:
   test:
     strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], suite: [bridge, cli] } }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 26 }
       - run: node --test --test-timeout=60000 worker/test/${{ matrix.suite }}.test.mjs
   real:
-    strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], what: ['run', 'up claude npm', 'up claude native', 'up codex npm', 'up codex native'] } }
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], what: ['run', 'up claude npm', 'up claude native', 'up codex npm', 'up codex native', 'cut claude npm', 'cut claude native', 'cut codex npm', 'cut codex native'] } }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

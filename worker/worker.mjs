@@ -27,7 +27,6 @@ import { homedir, hostname, userInfo, networkInterfaces, tmpdir, platform as osP
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Vault, Relay, RELAY_TOOLS, jevAsk } from './relay.mjs'
-import { createCli, cmdLine, codexIn } from './cli.mjs'
 
 const BASE = process.env.PES_BASE || 'https://pes.seliq.kr'
 const DIR = join(homedir(), '.config', 'pes-bridge')
@@ -47,6 +46,24 @@ const FIRST = WIN
 process.env.PATH = [...FIRST, process.env.PATH || (WIN ? '' : '/usr/bin:/bin')].join(SEP)
 const EXTS = WIN ? ['.exe', '.cmd', '.bat', ''] : ['']
 const which = (n) => { for (const d of process.env.PATH.split(SEP)) for (const x of EXTS) { const f = join(d, n + x); try { if (statSync(f).isFile()) return f } catch {} } return null }
+// ── AI 띄우기 ── (시험이 이 두 함수를 떼어 쓴다 — worker/test/kit.mjs)
+/**
+ * Windows 의 .cmd · .bat(npm 으로 깐 프로그램)은 바로 띄울 수 없다 — Node 가 그 자리에서 EINVAL 을 던진다. cmd.exe 로 띄우되, 인자가 글자 그대로 닿게 싼다.
+ * 싸는 법은 Rust 표준 라이브러리(append_bat_arg)와 같다: 인자마다 따옴표로 싸 & | < > ^ 를 글자로 두고, 안의 " 는 "" 로, %이름% 은 풀리지 않게 %%cd:~,% 로 바꾼다.
+ * 줄바꿈이 든 인자는 cmd.exe 가 줄을 끊으므로 받지 않는다(던진다). 돌려주는 것: [파일, 인자, 더할 옵션]. 그 밖에는 받은 그대로
+ */
+function cmdLine(bin, args, win = process.platform === 'win32') {
+  if (!win || !/\.(cmd|bat)$/i.test(bin)) return [bin, args, {}]
+  const q = (v) => {
+    const a = String(v)
+    if (/[\r\n\0]/.test(a)) throw new Error('줄바꿈이 든 인자는 넘길 수 없어요')
+    return `"${a.replace(/(\\*)("|$)/g, (_, b, e) => b + b + (e && '""')).replace(/%/g, '%%cd:~,%')}"`
+  }
+  return [process.env.comspec || 'cmd.exe', ['/e:ON', '/v:OFF', '/d', '/s', '/c', `"${[bin, ...args].map(q).join(' ')}"`], { windowsVerbatimArguments: true }]
+}
+/** codex login status 의 글 → 로그인됨(「Not logged in」 은 아니다) */
+const codexIn = (t) => /logged in/i.test(t) && !/not logged in/i.test(t)
+// ── /AI 띄우기 ──
 const CLAUDE = process.env.CLAUDE_BIN || which('claude') || (WIN ? 'claude.exe' : '/opt/homebrew/bin/claude')
 // ── 엔진: 프로젝트마다 PES 에서 고른 AI(pending_work 의 일마다 붙는 engine)로 돌린다. 따로 고르지 않은 프로젝트는 계정 기본 AI(「외부 AI」 창 · GET /mcp/me 의 engine) ──
 //   claude-code: Claude Code(claude -p) · codex: Codex CLI(codex exec) · opencode: OpenCode(opencode run)
@@ -115,6 +132,7 @@ const installing = {}
 async function ensureEngine(engine) {
   const bin = ENGINE_BIN[engine]
   const have = engine === 'claude-code' ? (process.env.CLAUDE_BIN || which('claude')) : which(bin)
+  if (cli.stuck(engine)) return null // 올리다 멈춘 AI — 쓰던 버전으로 되돌리기 전에는 띄우지도, 새로 깔지도 않는다
   if (have) return have
   const pkg = ENGINE_PKG[engine]
   if (!pkg) return null
@@ -207,6 +225,7 @@ function ensureTools(force = false) {
   if (toolsBusy) return toolsBusy
   if (!force && Date.now() - toolsAt < 6 * 3_600_000) return Promise.resolve()
   toolsBusy = (async () => {
+    if (cliBusy) await cliBusy // AI 의 자리를 바꾸는 중 — npm 을 함께 돌리지 않는다
     const ins = await tools('install', 1_800_000)
     for (const l of ins.out.split(/\r?\n/)) if (/^(INSTALLED|FAIL) /.test(l)) log(`조사 도구 ${l}`)
     const st = (await tools('check', 120_000)).out.split(/\r?\n/).filter(Boolean)
@@ -301,7 +320,7 @@ async function modelCatalog() {
 async function readCatalog() {
   // ready: 이 컴퓨터에 붙어 있는 AI(설치 + 로그인) — PES 화면이 이 AI만 고르게 한다
   const list = {}, def = {}, ready = { 'claude-code': false, codex: false, opencode: false }
-  const cl = process.env.CLAUDE_BIN || which('claude')
+  const cl = cli.stuck('claude-code') ? null : process.env.CLAUDE_BIN || which('claude')
   if (cl) {
     // default(Claude Code 가 고르는 기본)는 뺀다 — PES 에서 비워 두면 이 컴퓨터의 기본 모델로 돈다
     const got = await claudeModels(cl), ms = got.filter((m) => okModel(m.id) && m.id !== 'default')
@@ -309,7 +328,7 @@ async function readCatalog() {
     if (ms.length) list['claude-code'] = ms; else log('Claude Code 의 모델 목록을 읽지 못했어요')
     def['claude-code'] = okModel(readJson(CLAUDE_SETTINGS)?.model)
   }
-  const cx = which('codex')
+  const cx = cli.stuck('codex') ? null : which('codex')
   if (cx) {
     const r = await exec(cx, ['debug', 'models'], 40_000)
     try {
@@ -345,12 +364,16 @@ async function canRestrict(bin) {
 // ── Claude Code · Codex 의 새 버전 ── 하루에 한 번 확인하고, 이 브리지의 모든 계정에 일이 없을 때 하나씩 올린다(cli.mjs). 버전은 모델 목록과 함께 PES 에 알린다.
 // 끄기: PES_BRIDGE_NO_AI_UPDATE=1. 브리지 스스로 업데이트를 끈 곳(PES_BRIDGE_NO_UPDATE=1) · 개발 폴더 · 시험 모드(PES_BRIDGE_TEST)에서도 올리지 않는다(버전은 알린다)
 const CLI_KO = { ok: () => '', wait: (x) => `(새 버전 ${x.latest} — 일이 없을 때 올려요)`, failed: (x) => `(새 버전${x.latest ? ` ${x.latest}` : ''}으로 올리지 못했어요)`, manual: (x) => `(새 버전 ${x.latest} — 직접 올려 주세요)` }
-const cli = createCli({
-  file: join(DIR, 'cli.json'), home: homedir(), log,
-  off: process.env.PES_BRIDGE_NO_AI_UPDATE === '1' || process.env.PES_BRIDGE_NO_UPDATE === '1' || !!process.env.PES_BRIDGE_TEST || existsSync(join(ROOT, '.git')),
-  bin: (e) => (e === 'claude-code' && process.env.CLAUDE_BIN) || which(ENGINE_BIN[e]), npm: () => which('npm'), settings: () => readJson(CLAUDE_SETTINGS),
-})
-let cliBusy = null, cliVers = '' // cliBusy: 올리는 중(끝나면 풀린다) — 그동안 AI 를 새로 띄우지 않는다
+// cli.mjs 가 없거나 깨졌어도 브리지는 켜지고 AI 올리기 · 버전 알리기만 꺼진다
+let cli = { info: async () => ({}), next: () => null, upgrade: async () => false, recover: async () => false, pending: () => false, stuck: () => false }
+try {
+  cli = (await import('./cli.mjs')).createCli({
+    file: join(DIR, 'cli.json'), home: homedir(), log, cmdLine, codexIn,
+    off: process.env.PES_BRIDGE_NO_AI_UPDATE === '1' || process.env.PES_BRIDGE_NO_UPDATE === '1' || !!process.env.PES_BRIDGE_TEST || existsSync(join(ROOT, '.git')),
+    bin: (e) => (e === 'claude-code' && process.env.CLAUDE_BIN) || which(ENGINE_BIN[e]), npm: () => which('npm'),
+  })
+} catch (e) { log(`Claude Code · Codex 를 올리는 기능을 켜지 못했어요(${e?.code ?? e?.message ?? e}) — 나머지는 그대로 돌아요`) }
+let cliBusy = null, cliWork = false, cliVers = '' // cliBusy: AI 의 자리를 바꾸는 중(끝나면 풀린다) — 그동안 AI 를 새로 띄우지 않는다 · cliWork: 새 버전을 받고 확인하는 때까지 넣어 올리는 중
 /** 앞서 기억한 「이 AI 가 할 수 있는 것」을 잊는다 — 버전이 바뀌면 다시 본다 */
 const forget = () => { restrictOk = false; restrictWarned = false; profileOk = null; effortOk = null; catalog = null }
 /** 이 컴퓨터의 AI 버전 {AI: {ver, latest, state, how}}. 사용자가 직접 올려 버전이 바뀌었을 때도 기억을 버린다 */
@@ -361,15 +384,27 @@ async function cliInfo() {
   cliVers = s
   return v
 }
-/** 일이 없으면 새 버전으로 하나 올린다(1분마다 본다) */
+const idle = () => !(busy() || updating || reading || toolsBusy || Object.keys(installing).length)
+/** 일이 없을 때까지 기다렸다가 AI 를 새로 띄우지 못하게 막는다 → 푸는 함수 */
+async function cliHold() {
+  while (!idle()) await new Promise((r) => setTimeout(r, Math.min(CLI_TICK, 5000)))
+  let free
+  cliBusy = new Promise((r) => { free = r }).then(() => { cliBusy = null })
+  return free
+}
+const CLI_TICK = Number(process.env.PES_BRIDGE_TICK_MS) || 60_000
+/** 일이 없으면 새 버전으로 하나 올린다(1분마다 본다). npm 은 받아서 확인하는 동안 일을 막지 않고, 자리를 바꿀 때만 막는다 */
 async function cliTick() {
-  if (busy() || updating || reading || toolsBusy || !live.size) return
-  const e = cli.next()
-  if (!e) return
+  if (cliWork) return
+  const fix = cli.pending() // 되돌리지 못했거나 치우지 못한 것
+  if (!fix && (!idle() || !live.size)) return
+  const e = fix ? null : cli.next()
+  if (!fix && !e) return
+  cliWork = true
   let done = false
-  cliBusy = cli.upgrade(e).then((r) => { done = r; if (r) forget() }).catch((x) => log('AI 업데이트 오류', x?.message ?? x)).finally(() => { cliBusy = null })
-  await cliBusy
-  for (const a of live.values()) void a.key().then((k) => { if (k && !a.stopped) void a.sendModels(k, !done) }) // 바뀐 버전 · 모델 목록을 바로 알린다
+  try { done = fix ? await cli.recover() : await cli.upgrade(e, cliHold) } catch (x) { log('AI 업데이트 오류', x?.message ?? x) } finally { cliWork = false }
+  if (done) forget()
+  if (!fix || done) for (const a of live.values()) void a.key().then((k) => { if (k && !a.stopped) void a.sendModels(k, !done) }) // 바뀐 버전 · 모델 목록을 바로 알린다
 }
 
 // 값싼 확인: LLM 없이 pending_work 만 부른다(내 프로젝트만 — 관리자도 all 을 주지 않는다)
@@ -641,7 +676,7 @@ class Account {
     const slugs = slugsOf(out, kind === 'chat' ? ['chats'] : kind === 'polish' ? ['polish'] : kind === 'enrich' ? [] : ['start', 'new', 'open', 'review'])
     const label = `[${this.label}] ${kind === 'chat' ? '채팅 답' : kind === 'polish' ? '스킬대로 다듬기' : kind === 'enrich' ? '내 자료 다듬기' : ENGINE_KO[engine]}`
     const bin = await ensureEngine(engine)
-    if (!bin) { this.log(`${ENGINE_KO[engine]} 를 찾지 못해 실행하지 못했어요`); void beat(key, { slugs, kind, phase: 'error', error: `이 컴퓨터에 ${ENGINE_KO[engine]} 가 없어요 — 설치 스크립트를 다시 실행해 주세요` }); return }
+    if (!bin) { this.log(`${ENGINE_KO[engine]} 를 찾지 못해 실행하지 못했어요`); void beat(key, { slugs, kind, phase: 'error', error: cli.stuck(engine) ? `${ENGINE_KO[engine]} 를 쓰던 버전으로 되돌리는 중이에요 — 터미널에서 쓰고 있으면 닫고 잠시 뒤 다시 해 주세요` : `이 컴퓨터에 ${ENGINE_KO[engine]} 가 없어요 — 설치 스크립트를 다시 실행해 주세요` }); return }
     this.log(`(${why}) ${kind === 'chat' ? `채팅 물음 ${n}개` : kind === 'polish' ? `다듬을 조각 ${n}개` : kind === 'enrich' ? `다듬을 내 자료 ${n}개` : `할 일 ${n}건`} → ${ENGINE_KO[engine]}${okModel(pick) || effort ? ` (${[okModel(pick), effort && `effort ${effort}`].filter(Boolean).join(' · ')})` : ''} 시작`)
     // 작업 폴더는 계정 폴더(토큰 · MCP 설정이 있다)가 아니라 빈 전용 폴더 — AI 의 파일 도구 · 셸이 토큰 파일 옆에서 돌지 않게
     const work = join(homedir(), '.pes', 'work', this.id)
@@ -965,7 +1000,7 @@ async function applyUpdate(rev) {
     // 새 판을 실제로 띄워 본다 — 문법 · import · 맨 위 코드가 도는지. 판 글자가 나와야 통과
     const t = await new Promise((res) => execFile(process.execPath, [nw, '--version'], { timeout: 30_000, windowsHide: true, env: { ...process.env, PES_BRIDGE_NO_UPDATE: '1' } }, (e, so, se) => res({ ok: !e && /^\d{4}\.\d+\.\d+/.test(String(so).trim()), out: `${so ?? ''}${se ?? ''}`.trim() })))
     if (!t.ok) throw new Error(`새 판이 뜨지 않아요: ${t.out.split('\n').slice(-1)[0] || '출력 없음'}`)
-    if (busy()) { log('업데이트를 미뤄요 — 받는 사이에 일이 들어왔어요'); return false }
+    if (busy() || cliWork) { log('업데이트를 미뤄요 — 받는 사이에 일이 들어왔어요'); return false }
     rmSync(tgz, { force: true })
     cpSync(src, ROOT, { recursive: true, force: true }) // 덮어쓰기만(run.vbs · .rev 같은 설치 폴더의 다른 파일은 그대로)
     writeFileSync(REV_FILE, rev + '\n')
@@ -978,7 +1013,7 @@ async function checkUpdate() {
   try {
     const now = Date.now()
     if (now >= revNext) { revNext = now + UPDATE_EVERY; await latestRev() }
-    if (!revSeen || revSeen === REV || busy()) return // 일하는 중이면 다음 확인(1분 뒤) 때 다시 본다
+    if (!revSeen || revSeen === REV || busy() || cliWork) return // 일하는 중이면 다음 확인(1분 뒤) 때 다시 본다
     log(`새 판이 있어요(${revSeen.slice(0, 7)}${REV ? ` ← ${REV.slice(0, 7)}` : ''}) — 받아요`)
     const rev = revSeen; revSeen = ''; revTag = '' // 실패하면 다음 30분 확인 때 다시
     if (await applyUpdate(rev)) { log(`업데이트했어요(${rev.slice(0, 7)}) — 새 판으로 다시 켜져요`); for (const a of live.values()) a.stop(); process.exit(0) }
@@ -1048,7 +1083,8 @@ migrate()
 // 붙은 계정이 하나도 없으면 처음처럼 브라우저 「허용」으로 첫 계정을 붙인다
 if (!accountIds().length) { try { await oauthLogin(join(ACC, 'a1')) } catch (e) { log('로그인 연결 실패:', e.message) } }
 setInterval(() => void checkUpdate(), 60_000) // 1분마다 보되 GitHub 에는 30분마다 묻는다(일하는 중이라 미룬 업데이트는 쉬게 되면 바로)
-setInterval(() => void cliTick(), Number(process.env.PES_BRIDGE_TICK_MS) || 60_000) // Claude Code · Codex 새 버전 — 일이 없을 때
+cliBusy = cli.recover().catch((e) => log('AI 되돌리기 오류', e?.message ?? e)).finally(() => { cliBusy = null }) // 올리다 꺼졌으면 AI 를 띄우기 전에 쓰던 버전으로 되돌린다
+setInterval(() => void cliTick(), CLI_TICK) // Claude Code · Codex 새 버전 — 일이 없을 때
 void ensureTools(true) // 켤 때 조사 도구 확인 · 설치(알림 연결과 따로)
 void egoCheck() // ego-browser 전용 프로필 확인
 await sync()
