@@ -118,13 +118,19 @@ test('올리다 실패 → 쓰던 버전 그대로 failed, 같은 버전은 하�
   r.t += DAY + 1; r.plan({ to: '0.180.0' }); assert.equal((await r.look()).state, 'wait'); await r.cli.upgrade(r.e); assert.equal((await r.look()).state, 'ok')
 })
 test('명령은 끝났는데 버전이 그대로면 failed', async () => { const r = rig({ ...NATIVEISH, net: LATEST, plan: { same: true } }); await r.look(); assert.equal(await r.cli.upgrade(r.e), false); assert.equal((await r.look()).state, 'failed') })
-for (const [name, o, plan] of [['실행되지 않는 새 버전(npm)', NPMISH, { broken: true }], ['인자가 없어진 새 버전(공식 설치)', { mac: true }, { noFlag: '--restricted' }], ['로그인이 풀린 새 버전(npm)', NPMISH, { login: false }], ['인자가 없어진 새 버전(Windows npm)', { how: 'npm-win', win: true }, { noFlag: '--strict-mcp-config' }]])
+for (const [name, o, plan] of [['인자가 없어진 새 버전(공식 설치)', { mac: true }, { noFlag: '--restricted' }], ['로그인이 풀린 새 버전(npm)', NPMISH, { login: false }], ['인자가 없어진 새 버전(Windows npm)', { how: 'npm-win', win: true }, { noFlag: '--strict-mcp-config' }]])
   test(`쓰던 버전으로 되돌린다: ${name}`, here(!o.mac), async () => {
     const r = rig({ ...o, net: LATEST, plan: { to: '2.1.358', ...plan } })
     await r.look(); await r.cli.upgrade(r.e)
     const v = await r.look(); assert.equal(v.ver, '2.1.300'); assert.equal(v.state, 'failed'); assert.ok(r.logs.some((l) => /되돌렸어요|쓰던 버전\(2\.1\.300\)으로 계속해요/.test(l)), r.logs.join('\n'))
     r.t += 3 * DAY; assert.equal((await r.look()).state, 'failed') // 이 버전은 다시 하지 않는다
     r.net[`${NATIVE}latest`] = '2.1.359'; r.rc({ 'view @anthropic-ai/claude-code': '2.1.359' }); r.t += DAY; assert.equal((await r.look()).state, 'wait') // 다음 버전은 한다
+  })
+for (const [name, plan, guide] of [['실행되지 않음', { broken: true }, 'bad'], ['실행 파일을 받지 못함(끝 코드 0)', { part: true }, 'other']]) for (const [e, o] of [['Claude Code', NPMISH], ['Codex', { kind: 'codex', ver: '0.172.0', ...NPMISH }]])
+  test(`npm 새 버전을 굳히지 않고 하루 뒤에 다시 받는다: ${e} ${name}`, async () => {
+    const to = o.ver ? '0.180.0' : '2.1.358', r = rig({ ...o, net: LATEST, plan: { to, ...plan } }); await r.up()
+    const v = await SAFE(r, o.ver); assert.deepEqual([v.state, v.guide], ['failed', guide]); if (plan.part) assert.ok(r.logs.some((l) => /실행 파일을 받지 못했어요/.test(l)), r.logs.join('\n'))
+    assert.equal(r.cli.next(), null); r.t += DAY + 1; r.plan({ to }); assert.equal((await r.look()).state, 'wait'); await r.cli.upgrade(r.e); assert.equal(r.runs(), to)
   })
 test('원래 없던 인자 · 원래 로그아웃이면 되돌리지 않는다', async () => { const r = rig({ ...NPMISH, extra: { noFlag: '--restricted', login: false }, net: LATEST, plan: { to: '2.1.358', noFlag: '--restricted', login: false } }); await r.look(); await r.cli.upgrade(r.e); assert.equal((await r.look()).state, 'ok') })
 test('Windows: 터미널에서 쓰는 중이면 건드리지 않고 한 시간 뒤에 다시 본다', async (t) => {
@@ -276,9 +282,37 @@ for (const [name, o, to] of [['npm', { ...NPMISH }, '2.1.358'], ...(W ? [] : [['
     const r = rig({ ...o, net: LATEST, plan: { to, slow: 3000 } }), end = go(r, 0)
     for (let i = 0; i < 300 && !r.calls().some((c) => c.a[0] === 'update' || c.a[0] === 'install'); i++) await new Promise((ok) => setTimeout(ok, 50))
     await new Promise((ok) => setTimeout(ok, 500)); r.child.kill('SIGKILL'); await end
-    r.cli = r.make(); await r.cli.recover(); await SAFE(r, o.ver ?? '2.1.300'); await new Promise((ok) => setTimeout(ok, 3500)); assert.equal(r.runs(), o.ver ?? '2.1.300')
+    r.cli = r.make(); await r.cli.recover(); await SAFE(r, o.ver ?? '2.1.300'); await new Promise((ok) => setTimeout(ok, 3500)); assert.equal(r.runs(), o.ver ?? '2.1.300'); assert.deepEqual(r.left(), [], '치운 폴더가 다시 생기지 않는다')
     assert.equal((await r.look()).state, 'failed') // 켤 때마다 되풀이하지 않는다
   })
+// ── 그사이 사용자가 직접 깐 것 ──
+const KINDS = W ? [['npm', { ...CODEX, ...NPMISH }], ['Claude Code 공식 설치', { how: 'native-win', win: true }], ['Codex 공식 설치', { ...CODEX, win: true }]] : [['npm', NPMISH], ['Claude Code 공식 설치', {}], ['Codex 공식 설치', CODEX]]
+for (const [name, o] of KINDS) {
+  const [was, to, up] = o.ver ? ['0.172.0', '0.180.0', '0.181.0'] : ['2.1.300', '2.1.358', '2.1.359']
+  /** 쓰던 것을 보관한 뒤 꺼진 모습을 만든다 */
+  const cut = async () => { for (let at = 8; at < 20; at++) { const r = rig({ ...o, net: LATEST, plan: { to } }); await go(r, at); r.cli = r.make(); if (r.cli.stuck(r.e) && existsSync(join(JSON.parse(readFileSync(join(r.home, 'cli.json'), 'utf8'))[r.e].doing.dir, 'old0'))) return r } assert.fail('쓰던 것을 보관한 때가 없다') }
+  const install = (r, v, extra) => put(r.home, o.kind ?? 'claude', o.how ?? 'native', v, extra)
+  /** 되돌리지 못한 채로 있는 것으로 적는다 — 그때는 남은 명령을 이미 껐다. 가짜 명령이 끝나기를 기다린 뒤 사용자가 깐다 */
+  const stuck = async (r, v, extra) => { await new Promise((ok) => setTimeout(ok, 1500)); install(r, v.got, extra); const f = join(r.home, 'cli.json'), m = JSON.parse(readFileSync(f, 'utf8')); Object.assign(m[r.e].doing, { stuck: true, ...v }); writeFileSync(f, JSON.stringify(m)); r.cli = r.make() }
+  test(`꺼진 사이에 더 높은 버전을 직접 깔았으면 그대로 둔다: ${name}`, { timeout: 120_000 }, async () => { const r = await cut(); install(r, up); assert.equal(await r.cli.recover(), true); await SAFE(r, up); assert.equal(r.cli.pending(), false) })
+  test(`되돌리지 못해 직접 다시 깔았으면(올리던 버전) 그대로 둔다: ${name}`, { timeout: 120_000 }, async () => { const r = await cut(); await stuck(r, { got: to }); assert.equal(await r.cli.recover(), true); await SAFE(r, to); assert.equal((await r.look()).state, 'ok') })
+  test(`되돌리지 못한 새 버전이 브리지와 맞지 않으면 되돌린다: ${name}`, { timeout: 120_000 }, async () => { const r = await cut(); await stuck(r, { got: to }, { noFlag: o.ver ? '--ignore-rules' : '--restricted' }); assert.equal(await r.cli.recover(), true); if (o.how !== 'native-win') await SAFE(r, was); else assert.ok(r.runs()) })
+}
+test('사용자가 직접 친 update 는 끄지 않는다', { timeout: 60_000 }, async () => {
+  const r = rig({ ...NATIVEISH, net: LATEST, plan: { to: '2.1.358', slow: 3000 } }), end = go(r, 0)
+  for (let i = 0; i < 300 && !r.did('claude', 'update').length; i++) await new Promise((ok) => setTimeout(ok, 50))
+  await new Promise((ok) => setTimeout(ok, 300)); r.child.kill('SIGKILL'); await end
+  const mine = spawn(r.bin, ['update'], { stdio: 'ignore' }), over = new Promise((ok) => mine.on('close', (code, sig) => ok([code, sig]))) // 명령줄이 브리지의 것과 같다
+  await new Promise((ok) => setTimeout(ok, 500)); r.cli = r.make(); await r.cli.recover(); assert.deepEqual(await over, [0, null]); assert.equal(r.did('claude', 'update').length, 2)
+})
+test('적어 둔 번호를 다른 프로그램이 쓰고 있으면 끄지 않는다', async (t) => {
+  const r = rig({ ...NPMISH, net: LATEST }), other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }); t.after(() => other.kill('SIGKILL'))
+  await new Promise((ok) => setTimeout(ok, 300))
+  for (const at of [Date.now() - 60_000, 1000]) { // 띄운 때가 다르다 · 그 뒤에 컴퓨터를 다시 켰다
+    writeFileSync(join(r.home, 'cli.json'), JSON.stringify({ 'claude-code': { doing: { dir: join(r.home, '.pes-claude'), was: '2.1.300', to: '2.1.358', how: 'npm', bin: r.bin, pid: other.pid, at } } }))
+    r.cli = r.make(); await r.cli.recover(); assert.equal(other.exitCode ?? other.signalCode, null)
+  }
+})
 test('제자리에 놓지 못하는 동안은 AI 를 띄우지 않고 failed 로 알리다가, 풀리면 되돌린다', { skip: W && 'macOS 갈래' }, async () => {
   const r = rig({ ...NPMISH, net: LATEST, plan: { to: '2.1.358' } }), pkg = join(r.it.prefix, 'lib', 'node_modules', '@anthropic-ai', 'claude-code'), keep = join(r.it.prefix, 'lib', 'node_modules', '.pes-claude')
   mkdirSync(keep); renameSync(pkg, join(keep, 'old0')); await r.look() // 자리를 바꾸다 꺼진 모습

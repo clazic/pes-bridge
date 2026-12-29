@@ -136,8 +136,8 @@ export function createCli(o) {
       c.on('error', (e) => { err += String(e?.message ?? e); end(1) }); c.on('close', (code) => end(code ?? 1))
     })
   }
-  /** 버전 {v, slow} — 처음 띄울 때 백신 검사로 늦을 수 있어 한 번 더 본다 */
-  async function verNow(bin) { let r; for (let i = 0; i < 2; i++) { r = await run(bin, ['--version'], 60_000); const v = verOf(r.out); if (v && !r.code) return { v } } return { v: '', slow: r.slow } }
+  /** 버전 {v, slow, t: 실행되지 않을 때 나온 글} — 처음 띄울 때 백신 검사로 늦을 수 있어 한 번 더 본다 */
+  async function verNow(bin) { let r; for (let i = 0; i < 2; i++) { r = await run(bin, ['--version'], 60_000); const v = verOf(r.out); if (v && !r.code) return { v } } return { v: '', slow: r.slow, t: r.out + r.err } }
   /** 실패한 이유 — npm 은 마지막 줄이 기록 파일 안내라서, 오류 줄에서 고른다 */
   function reason(r) {
     const l = (r.err.trim() || r.out.trim()).split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
@@ -278,6 +278,7 @@ export function createCli(o) {
       // 사용자가 터미널에서 쓸 npm — 그 폴더에 함께 있는 것이 먼저다
       const near = join(h.prefix, win ? 'npm.cmd' : join('bin', 'npm')), npm = there(near) ? near : o.npm()
       if (pol.unsure || pol.channel !== 'latest' || !npm || linkOf(pkg) != null || !room(mods, [pkg])) return 'other'
+      if (t?.to === to && t.part) return 'other' // 화면의 명령은 쓰던 자리에 바로 깐다 — 이번처럼 실행 파일을 받지 못하면 쓰던 것까지 없어진다
       const w = await npmWay(e, npm, { ...process.env, PATH: dirname(near) + (win ? ';' : ':') + (process.env.PATH ?? '') })
       if (w.why || w.allow) return 'other' // 화면의 명령에는 설치 스크립트를 허용하는 인자가 없다
       const at = (d) => { try { d = realpathSync(d) } catch {} return win ? d.toLowerCase() : d }
@@ -351,20 +352,26 @@ export function createCli(o) {
     }
     return miss
   }
-  /** 새로 깐 것을 본다 {v, why: 쓸 수 없는 이유, bad: 이 버전은 다시 하지 않는다} — 괜찮으면 why 가 없다 */
-  async function check(e, bin, { was, login, lack }) {
-    const { v, slow } = await verNow(bin)
-    if (!v) return { v, why: '실행되지 않아요', bad: !slow }
-    if (cmpVer(v, was) < 0) return { v, why: `쓰던 것보다 낮은 버전이에요(${v})`, bad: true }
+  /** npm 이 실행 파일을 받지 못했나 — 선택 의존성(이 컴퓨터용 실행 파일)은 받지 못해도 npm 이 끝 코드 0 으로 끝난다 */
+  function noExe(pkg, t) {
+    const d = docOf(textOf(join(pkg, 'package.json'))), l = Object.keys((d && d !== BAD && d.optionalDependencies) || {})
+    return (l.length > 0 && !l.some((n) => there(join(pkg, 'node_modules', ...n.split('/'))))) || /native binary not installed|missing optional dependency/i.test(t)
+  }
+  /** 새로 깐 것을 본다 {v, why: 쓸 수 없는 이유, mark: 적어 둘 것(upgrade 의 no)} — 괜찮으면 why 가 없다. pkg: npm 이 따로 깐 패키지 폴더 */
+  async function check(e, bin, { was, login, lack }, pkg) {
+    const { v, slow, t } = await verNow(bin)
+    if (!v && pkg) return noExe(pkg, t) ? { v, why: '새 버전의 실행 파일을 받지 못했어요', mark: 'part' } : { v, why: '실행되지 않아요', mark: 'seen' } // 받다가 끊겨도 이렇게 된다 — 굳히지 않는다
+    if (!v) return { v, why: '실행되지 않아요', mark: slow ? 'seen' : 'bad' }
+    if (cmpVer(v, was) < 0) return { v, why: `쓰던 것보다 낮은 버전이에요(${v})`, mark: 'bad' }
     if (v === was) return { v, why: '버전이 그대로예요' }
     const l = await lacks(e, bin), gone = l?.filter((f) => !lack.includes(f))
-    if (!l) return { v, why: '도움말을 읽지 못해 확인하지 못했어요' }
-    if (gone.length) return { v, why: `브리지가 쓰는 인자가 없어졌어요(${gone.join(' ')})`, bad: true }
+    if (!l) return { v, why: '도움말을 읽지 못해 확인하지 못했어요', mark: 'seen' }
+    if (gone.length) return { v, why: `브리지가 쓰는 인자가 없어졌어요(${gone.join(' ')})`, mark: 'bad' }
     const now = login && (await loggedIn(e, bin))
-    return login && !now ? { v, why: now === false ? '로그인이 풀렸어요' : '로그인을 확인하지 못했어요', bad: now === false } : { v }
+    return login && !now ? { v, why: now === false ? '로그인이 풀렸어요' : '로그인을 확인하지 못했어요', mark: now === false ? 'bad' : 'seen' } : { v }
   }
 
-  // ── 자리 바꾸기 · 되돌리기 ── doing: { dir(보관하는 폴더), was, to, how, bin, got(새 버전), pid · at(올리는 명령의 번호 · 띄운 때), moves(이것이 있으면 제자리를 건드렸을 수 있다), done(치우는 일만 남았다) }
+  // ── 자리 바꾸기 · 되돌리기 ── doing: { dir(보관하는 폴더), was, to, how, bin, login · lack(올리기 전에 본 것 — check), got(새 버전), pid · at(올리는 명령의 번호 · 띄운 때), moves(이것이 있으면 제자리를 건드렸을 수 있다), done(치우는 일만 남았다) }
   //   moves: { at(제자리), old(보관한 자리), neu(새것 — npm) } · { at, link(링크 글) }
   /** 이름 바꾸기 — Windows 는 백신이 잠깐 붙잡을 수 있어 5초까지 다시 해 본다 */
   async function mv(a, b) { for (let i = 0; ; i++) { try { return renameSync(a, b) } catch (e) { if (!win || i >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e; await nap(250) } } }
@@ -402,23 +409,41 @@ export function createCli(o) {
     log(v ? `${KO[e]} 를 쓰던 버전(${v})으로 되돌렸어요` : `${KO[e]} 를 되돌렸지만 실행되지 않아요 — 직접 다시 설치해 주세요`)
     return v
   }
-  /** 브리지는 꺼졌는데 올리던 명령이 아직 돌면 끈다(되돌린 뒤에 다시 바꾸지 않게). 명령줄로 찾는다 — 브리지는 실행 파일의 온 길로 띄우므로 사용자가 친 명령과 구별된다.
-   *  Windows 는 브리지가 꺼지면 띄운 명령(codex update)만 함께 꺼지고 그것이 띄운 설치 프로그램은 남는다 — 적어 둔 번호가 부모이고 그때 만들어진 것도 찾는다. 번호는 다른 프로그램이 다시 쓸 수 있어, 그 번호가 살아 있거나 컴퓨터를 다시 켰으면 보지 않는다 */
+  /**
+   * 브리지는 꺼졌는데 올리던 명령이 아직 돌면 끈다(되돌린 뒤에 다시 바꾸지 않게). 적어 둔 번호(pid)와 띄운 때(at)로 찾는다 — 사용자가 직접 친 같은 명령은 건드리지 않는다.
+   *   번호는 다른 프로그램이 다시 쓸 수 있다 — 컴퓨터를 다시 켰거나, 만들어진 때가 맞지 않으면 보지 않는다. 번호를 적기 전에 꺼졌을 때만 명령줄(실행 파일의 온 길 + update)로 찾는다.
+   *   macOS · Linux: 그 번호의 프로세스 그룹(npm 은 제 이름을 바꿔 명령줄에 폴더가 보이지 않는다)
+   *   Windows: 그 번호, 또는 그 번호가 부모인 것 — 브리지가 꺼지면 띄운 명령(codex update)만 함께 꺼지고 그것이 띄운 설치 프로그램은 남는다
+   */
   async function stop(d) {
+    const pid = d.pid && Date.now() - uptime() * 1000 < d.at ? d.pid : 0
     for (let i = 0; i < 3; i++) {
-      let ids
+      let n = 0
       if (win) {
-        const pid = d.pid && Date.now() - uptime() * 1000 < d.at ? d.pid : 0
-        const ps = `$all = @(([wmisearcher]'SELECT ProcessId, ParentProcessId, CreationDate, CommandLine FROM Win32_Process').Get()); $live = $false; foreach ($p in $all) { if ($p.ProcessId -eq ${pid}) { $live = $true } }; $from = ([datetime]'1970-01-01').AddMilliseconds(${d.at || 0}); foreach ($p in $all) { $c = [string]$p.CommandLine; if ($c.Contains($env:PES_AI_DIR) -or $c.Contains($env:PES_AI_BIN + ' update') -or $c.Contains($env:PES_AI_BIN + '" update')) { $p.ProcessId } elseif (${pid} -and -not $live -and $p.ParentProcessId -eq ${pid}) { $t = [Management.ManagementDateTimeConverter]::ToDateTime($p.CreationDate).ToUniversalTime(); if ($t -ge $from.AddSeconds(-5) -and $t -le $from.AddMinutes(11)) { $p.ProcessId } } }`
-        ids = (await run('powershell.exe', ['-NoProfile', '-Command', ps], 60_000, { ...process.env, PES_AI_DIR: d.dir, PES_AI_BIN: d.bin })).out.split(/\s+/).filter((x) => /^\d+$/.test(x))
+        const ps = `$all = @(([wmisearcher]'SELECT ProcessId, ParentProcessId, CreationDate, CommandLine FROM Win32_Process').Get()); $on = @{}; foreach ($p in $all) { $on[[string]$p.ProcessId] = 1 }; $from = ([datetime]'1970-01-01').AddMilliseconds(${d.at || 0}); foreach ($p in $all) { $c = [string]$p.CommandLine; $s = -1000; try { $s = ([Management.ManagementDateTimeConverter]::ToDateTime($p.CreationDate).ToUniversalTime() - $from).TotalSeconds } catch {}; if ($c.Contains($env:PES_AI_DIR)) { $p.ProcessId } elseif (${pid}) { if (($p.ProcessId -eq ${pid} -and [Math]::Abs($s) -le 5) -or ($p.ParentProcessId -eq ${pid} -and -not $on['${pid}'] -and $s -ge -5 -and $s -le 660)) { $p.ProcessId } } elseif (${d.pid ? 0 : 1} -and -not $on[[string]$p.ParentProcessId] -and ($c.Contains($env:PES_AI_BIN + ' update') -or $c.Contains($env:PES_AI_BIN + '" update'))) { $p.ProcessId } }`
+        const ids = (await run('powershell.exe', ['-NoProfile', '-Command', ps], 60_000, { ...process.env, PES_AI_DIR: d.dir, PES_AI_BIN: d.bin })).out.split(/\s+/).filter((x) => /^\d+$/.test(x))
         for (const x of ids) await run('taskkill', ['/pid', x, '/T', '/F'], 15_000)
+        n = ids.length
       } else {
-        ids = (await run('/bin/ps', ['-axo', 'pid=,pgid=,command='], 15_000)).out.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter((m) => m && (m[3].includes(d.dir) || m[3].includes(`${d.bin} update`)))
-        for (const m of ids) try { process.kill(m[1] === m[2] ? -m[1] : Number(m[1]), 'SIGKILL') } catch {}
+        const all = (await run('/bin/ps', ['-axo', 'pid=,pgid=,etime=,command='], 15_000)).out.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.*)$/.exec(l)).filter(Boolean)
+          .map((m) => ({ id: Number(m[1]), group: Number(m[2]), s: (Date.now() - d.at) / 1000 - ((Number(m[3] ?? 0) * 24 + Number(m[4] ?? 0)) * 60 + Number(m[5])) * 60 - Number(m[6]), cmd: m[7] })) // s: 띄운 때로부터 몇 초 뒤에 만들어졌나
+        const head = all.find((x) => x.id === pid), ours = pid && (!head || Math.abs(head.s) <= 5)
+        const hit = all.filter((x) => (ours && x.group === pid && x.s >= -5 && x.s <= 660) || x.cmd.includes(d.dir) || (!d.pid && x.cmd.includes(`${d.bin} update`)))
+        for (const x of hit) try { process.kill(x.id === x.group ? -x.id : x.id, 'SIGKILL') } catch {}
+        n = hit.length
       }
-      if (!ids.length) return
+      if (!n) return
       await nap(300)
     }
+  }
+  /** 그사이 사용자가 직접 깐 버전 — 그대로 둘 것이면 그 버전, 되돌려야 하면 '' */
+  async function theirs(e, d) {
+    let bin = d.bin, { v } = await verNow(bin)
+    if (!v && d.stuck) { bin = o.bin(e); v = bin && bin !== d.bin ? (await verNow(bin)).v : '' } // 다른 방법으로 깔았을 수 있다
+    if (!v) return ''
+    // 올리던 바로 그 버전은 브리지가 놓다 만 것일 수 있다. 되돌리지 못해 「다시 설치」를 안내한 뒤라면, 확인해서 괜찮을 때 그대로 둔다
+    if (v === d.got || v === d.to) return d.stuck && !(await check(e, bin, { lack: [], ...d })).why ? v : ''
+    return cmpVer(v, d.to) > 0 || (d.stuck && cmpVer(v, d.was) >= 0) ? v : ''
   }
   /** 끝나지 않은 올리기를 마무리한다 — 켤 때, 그리고 되돌리지 못한 동안 1분마다. 제자리로 돌려놓은 것이 있으면 true */
   async function recover() {
@@ -429,9 +454,9 @@ export function createCli(o) {
       if (!d.done && !d.stuck) await stop(d)
       if (d.done || !d.moves) { await finish(e, d); if (!d.done) log(`${KO[e]} 새 버전을 받다가 꺼졌어요 — 쓰던 버전은 그대로예요`); continue }
       last = null
-      // 되돌리지 못한 사이에 사용자가 직접 고쳤으면 그대로 둔다
-      if (d.stuck) { const b = o.bin(e), { v } = b ? await verNow(b) : {}; if (v && v !== d.got && cmpVer(v, d.was) >= 0) { keep(e, { lost: undefined }); await finish(e, d); did = true; continue } }
-      else log(`${KO[e]} 를 새 버전으로 올리다가 꺼졌어요 — 쓰던 버전(${d.was})으로 되돌려요`)
+      const v = await theirs(e, d)
+      if (v) { keep(e, { lost: undefined }); await finish(e, d); log(`${KO[e]} 는 지금 깔려 있는 버전(${v})을 그대로 써요`); did = true; continue }
+      if (!d.stuck) log(`${KO[e]} 를 새 버전으로 올리다가 꺼졌어요 — 쓰던 버전(${d.was})으로 되돌려요`)
       await undo(e, d); if (!stuck(e)) did = true
     }
     return did
@@ -454,14 +479,14 @@ export function createCli(o) {
       last = null // 끝나면 새로 본다
       if (!p || !was || cmpVer(was, to) >= 0) return false
       const base = { was, login: await loggedIn(e, bin), lack: await lacks(e, bin) }
-      // bad: 이 버전은 다시 하지 않는다 · seen: 깔아 보니 쓸 수 없었다(다시는 해 본다)
-      const no = (why, bad, seen) => { if (bad || seen) keep(e, { tried: { to, at: now(), ...(bad ? { bad: true } : { seen: true }) } }); log(`${KO[e]} 를 ${to} 로 올리지 못했어요 — 쓰던 버전(${was})으로 계속해요: ${why}`); return false }
+      // mark — bad: 이 버전은 다시 하지 않는다 · seen: 깔아 보니 쓸 수 없었다(하루 뒤에 다시) · part: 실행 파일을 받지 못했다(하루 뒤에 다시)
+      const no = (why, mark) => { if (mark) keep(e, { tried: { to, at: now(), [mark]: true } }); log(`${KO[e]} 를 ${to} 로 올리지 못했어요 — 쓰던 버전(${was})으로 계속해요: ${why}`); return false }
       // 먼저 적는다 — 도중에 꺼져도 켤 때마다 되풀이하지 않게. 적을 수 없으면 되돌릴 길을 잃을 수 있어 하지 않는다
-      const d = { dir: p.dir, was, to, how: h.how, bin }, write = (v) => keep(e, { doing: Object.assign(d, v) })
+      const d = { dir: p.dir, how: h.how, bin, to, ...base }, write = (v) => keep(e, { doing: Object.assign(d, v) })
       if (!keep(e, { tried: { to, at: now() } })) { later[e] = now() + DAY; return no('올리는 일을 적어 둘 수 없어요') }
       if (!base.lack) return no('쓰던 버전의 도움말을 읽지 못했어요')
       log(`${KO[e]} 를 새 버전으로 올려요 (${was} → ${to})`)
-      const drop = async (why, bad, seen) => { await finish(e, d); return no(why, bad, seen) }, go = () => run(p.cmd[0], p.cmd[1], 10 * 60_000, process.env, (pid) => write({ pid, at: Date.now() }))
+      const drop = async (why, mark) => { await finish(e, d); return no(why, mark) }, go = () => run(p.cmd[0], p.cmd[1], 10 * 60_000, process.env, (pid) => write({ pid, at: Date.now() }))
       if (!write({})) return no('올리는 일을 적어 둘 수 없어요')
       try {
         await rm(p.dir, { recursive: true, force: true, maxRetries: 5 }); mkdirSync(p.npm ? p.root : p.dir, { recursive: true })
@@ -470,9 +495,9 @@ export function createCli(o) {
           r = await go()
           if (r.code) return await drop(reason(r))
           const mods = win ? join(p.root, 'node_modules') : join(p.root, 'lib', 'node_modules'), names = (q) => readdirSync(q).filter((f) => f !== '.package-lock.json').join(), [scope, name] = PKG[e].split('/'), neu = join(mods, scope, name)
-          const c = await check(e, win ? join(p.root, `${BIN[e]}.cmd`) : join(p.root, 'bin', BIN[e]), base)
-          if (c.why) return await drop(c.why, c.bad, c.v !== was)
-          if (names(mods) !== scope || names(join(mods, scope)) !== name || linkOf(neu) != null) return await drop('새 버전의 폴더 짜임이 달라요', true)
+          const c = await check(e, win ? join(p.root, `${BIN[e]}.cmd`) : join(p.root, 'bin', BIN[e]), base, neu)
+          if (c.why) return await drop(c.why, c.mark)
+          if (names(mods) !== scope || names(join(mods, scope)) !== name || linkOf(neu) != null) return await drop('새 버전의 폴더 짜임이 달라요', 'bad')
           open = await hold(); if (asking) await asking
           if ((await verNow(bin)).v !== was) return await drop('그사이 버전이 바뀌었어요')
           // 실행 이름(bin)이 새 버전에서 달라졌을 때만 그것도 바꾼다. 원래 없던 것(예: 지워 둔 .ps1)은 만들지 않는다
@@ -481,7 +506,7 @@ export function createCli(o) {
           for (const m of d.moves) { await mv(m.at, m.old); await mv(m.neu, m.at) }
           const { v } = await verNow(bin)
           if (v === c.v) { await finish(e, d); if (cmpVer(v, to) >= 0) keep(e, { tried: undefined }); log(`${KO[e]} 를 올렸어요 (${was} → ${v})`); return true }
-          no('자리를 바꾼 뒤 실행되지 않아요', true); await undo(e, d); return true
+          no('자리를 바꾼 뒤 실행되지 않아요', 'seen'); await undo(e, d); return true
         }
         open = await hold(); if (asking) await asking
         const moves = []
@@ -491,7 +516,7 @@ export function createCli(o) {
         r = await go()
         const c = await check(e, bin, base)
         if (!c.why) { await finish(e, d); if (cmpVer(c.v, to) >= 0) keep(e, { tried: undefined }); log(`${KO[e]} 를 올렸어요 (${was} → ${c.v})`); return true }
-        no(c.v === was && r.code ? reason(r) : c.why, c.bad, c.v !== was); write({ got: c.v === was ? undefined : c.v }); await undo(e, d); return c.v !== was
+        no(c.v === was && r.code ? reason(r) : c.why, c.mark); write({ got: c.v === was ? undefined : c.v }); await undo(e, d); return c.v !== was
       } catch (x) {
         no(x?.message ?? x); if (d.moves) await undo(e, d); else await finish(e, d)
         return true

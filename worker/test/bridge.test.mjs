@@ -88,6 +88,7 @@ test('올리는 동안 들어온 일은 끝난 뒤에 시작한다(공식 설치
   const up = await until(() => did(b, 'update')[0], 20_000, '올리기'); left = 1; pes.notify('p chat')
   const s = await until(() => spawned(b)[0], 20_000, '채팅 답'); left = 0
   assert.ok(s.t - up.t >= 2500, `${s.t - up.t}`); assert.match(b.out, /끝나면 시작해요/)
+  const w = pes.beats.filter((x) => /올리는 중/.test(x.tool)); assert.deepEqual(w, [{ slugs: ['p'], kind: 'chat', phase: 'start', tool: 'Claude Code 를 새 버전으로 올리는 중이에요. 끝나면 바로 시작해요.' }]); assert.ok(w[0].tool.length <= 60); assert.equal(pes.beats[0], w[0]) // 기다리는 이유를 한 번
 })
 test('npm 은 새 버전을 받는 동안에도 채팅에 바로 답하고, 답이 끝난 뒤에 자리를 바꾼다', async (t) => {
   let left = 0

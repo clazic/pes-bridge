@@ -57,11 +57,12 @@ function put() {
 if (how === 'native') process.env.PATH = dirname(bin) + delimiter + process.env.PATH
 put(); console.log('실제 자리:', realpathSync(bin))
 const logs = [], state = join(tempHome(), 'cli.json')
+let part = false // 참이면 npm 이 이 컴퓨터용 실행 파일을 받지 못한 것처럼 하고 끝 코드 0 으로 끝나게 한다
 let spoil = false // 참이면 새 버전의 도움말에서 브리지가 쓰는 인자 하나를 지워 「인자가 없어진 새 버전」으로 보이게 한다 — 되돌리기는 진짜로 돈다
 const GONE = kind === 'claude' ? '--restricted' : '--ignore-rules'
 const make = () => createCli({ file: state, home, off: false, bin: (x) => (x === e && existsSync(bin) ? bin : null), npm: findNpm, cmdLine, codexIn, log: (s) => { logs.push(s); console.log(new Date().toISOString(), s) },
   spawn: (f, a, o) => {
-    const line = [f, ...a].join(' '), c = spawn(f, a, o)
+    const line = [f, ...a].join(' '), c = spawn(f, a, part && / install\b|"install"/.test(line) && line.includes('.pes-') ? { ...o, env: { ...o.env, npm_config_omit: 'optional' } } : o)
     if (!spoil || !/--help/.test(line) || !(how === 'npm' ? line.includes('.pes-') : version() === latest)) return c
     const on = c.stdout.on.bind(c.stdout); let all = ''
     c.stdout.on = (ev, g) => { if (ev !== 'data') return on(ev, g); on('data', (d) => { all += d }); c.on('close', () => g(all.replaceAll(GONE, '--x'))); return c.stdout }
@@ -82,7 +83,13 @@ if (mode === 'up') {
   spoil = true; await c.upgrade(e); spoil = false
   v = await look(c); assert.equal(v.ver, prev, '앞 버전으로 돈다'); assert.equal(v.state, 'failed'); assert.equal(v.how, how); assert.equal(v.guide, 'bad', '못 쓰는 버전을 받으라고 안내하지 않는다')
   assert.ok(logs.some((l) => l.includes('인자가 없어졌어요'))); if (how === 'native') assert.ok(logs.some((l) => /되돌렸어요/.test(l)))
-  assert.equal(version(), prev); assert.equal(existsSync(keepDir), false); console.log(`되돌리기 통과: ${latest} → ${v.ver}`); process.exit(0)
+  assert.equal(version(), prev); assert.equal(existsSync(keepDir), false); console.log(`되돌리기 통과: ${latest} → ${v.ver}`)
+  if (how === 'npm') { // 실행 파일을 받지 못한 새 버전 — 쓰던 것은 그대로고, 그 버전을 굳히지 않는다
+    rmSync(state, { force: true }); logs.length = 0; c = make(); await look(c); part = true; await c.upgrade(e); part = false; v = await look(c)
+    assert.ok(logs.some((l) => l.includes('실행 파일을 받지 못했어요')), logs.join('\n')); assert.deepEqual([v.ver, v.state, v.guide], [prev, 'failed', 'other']); assert.equal(version(), prev)
+    const m = JSON.parse(readFileSync(state, 'utf8'))[e]; assert.equal(m.tried.bad, undefined); assert.equal(m.tried.part, true); assert.equal(existsSync(keepDir), false); console.log('실행 파일을 받지 못한 때 통과')
+  }
+  process.exit(0)
 }
 
 // ── 도중에 끊기 ──
@@ -99,7 +106,7 @@ async function back(what) {
   const c = make(), hurt = c.stuck(e); await c.recover()
   const v = version(); console.log(`== ${what}: 자리를 건드린 뒤 ${hurt} · 보관 폴더 ${mb(size)} · 다시 켠 뒤 ${v || '없음'}`)
   assert.ok(v === prev || (v === latest && !hurt && (!d || d.done)), `${what}: 버전 「${v}」`); assert.equal(existsSync(keepDir), false, '보관한 폴더가 남지 않는다'); assert.equal(c.pending(), false)
-  await new Promise((ok) => setTimeout(ok, 5000)); assert.equal(version(), v, '남은 명령이 나중에 바꾸지 않는다')
+  await new Promise((ok) => setTimeout(ok, 5000)); assert.equal(version(), v, '남은 명령이 나중에 바꾸지 않는다'); assert.equal(existsSync(keepDir), false, '치운 폴더가 다시 생기지 않는다')
   if (v !== prev) put()
   return { hurt, v }
 }

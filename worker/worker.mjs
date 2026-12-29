@@ -375,7 +375,7 @@ try {
     bin: (e) => (e === 'claude-code' && process.env.CLAUDE_BIN) || which(ENGINE_BIN[e]), npm: () => which('npm'),
   })
 } catch (e) { log(`Claude Code · Codex 를 올리는 기능을 켜지 못했어요(${e?.code ?? e?.message ?? e}) — 나머지는 그대로 돌아요`) }
-let cliBusy = null, cliWork = false, cliVers = '' // cliBusy: AI 의 자리를 바꾸는 중(끝나면 풀린다) — 그동안 AI 를 새로 띄우지 않는다 · cliWork: 새 버전을 받고 확인하는 때까지 넣어 올리는 중
+let cliBusy = null, cliWork = false, cliNow = '', cliVers = '' // cliBusy: AI 의 자리를 바꾸는 중(끝나면 풀린다) — 그동안 AI 를 새로 띄우지 않는다 · cliWork: 새 버전을 받고 확인하는 때까지 넣어 올리는 중 · cliNow: 올리는 AI
 /** 앞서 기억한 「이 AI 가 할 수 있는 것」을 잊는다 — 버전이 바뀌면 다시 본다 */
 const forget = () => { restrictOk = false; restrictWarned = false; profileOk = null; effortOk = null; catalog = null }
 /** 이 컴퓨터의 AI 버전 {AI: {ver, latest, state, how, guide}}. 사용자가 직접 올려 버전이 바뀌었을 때도 기억을 버린다 */
@@ -402,9 +402,9 @@ async function cliTick() {
   if (!fix && (!idle() || !live.size)) return
   const e = fix ? null : cli.next()
   if (!fix && !e) return
-  cliWork = true
+  cliWork = true; cliNow = e ?? ''
   let done = false
-  try { done = fix ? await cli.recover() : await cli.upgrade(e, cliHold) } catch (x) { log('AI 업데이트 오류', x?.message ?? x) } finally { cliWork = false }
+  try { done = fix ? await cli.recover() : await cli.upgrade(e, cliHold) } catch (x) { log('AI 업데이트 오류', x?.message ?? x) } finally { cliWork = false; cliNow = '' }
   if (done) forget()
   if (!fix || done) for (const a of live.values()) void a.key().then((k) => { if (k && !a.stopped) void a.sendModels(k, !done) }) // 바뀐 버전 · 모델 목록을 바로 알린다
 }
@@ -436,6 +436,8 @@ async function beat(key, b) {
 }
 const RKS = ['start', 'new', 'open', 'review'] // pending_work 의 라운드 일 갈래
 const slugsOf = (out, ks) => [...new Set(ks.flatMap((k) => (Array.isArray(out?.[k]) ? out[k] : []).map((x) => x.slug)).filter(Boolean))]
+/** 이 일의 프로젝트들 */
+const slugsFor = (kind, out) => slugsOf(out, kind === 'chat' ? ['chats'] : kind === 'polish' ? ['polish'] : kind === 'enrich' ? [] : ['start', 'new', 'open', 'review'])
 // 프롬프트는 표준 입력으로 넘긴다 — 긴 여러 줄 글을 명령 인자로 넘기면 Windows(특히 .cmd)에서 깨진다
 // 엔진마다 JSON 줄 읽기: set(phase, tool) 로 지금 하는 일, fail(사유) 로 오류, done(글) 로 마지막 답
 const READERS = {
@@ -625,7 +627,12 @@ class Account {
    *   claude-code: 도구를 이름으로 묶는다(--allowedTools) · codex: 작업 폴더만 쓰기 + 인터넷 허용, 확인 없이 · opencode: 셸은 조사 도구만, 파일 고치기 막음
    */
   async agent(kind, prompt, out, key, why, n, engine, pick = '', effort = '') {
-    if (cliBusy) { this.log(`(${why}) AI 를 새 버전으로 올리는 중이라 끝나면 시작해요`); await cliBusy }
+    if (cliBusy) {
+      this.log(`(${why}) AI 를 새 버전으로 올리는 중이라 끝나면 시작해요`)
+      // 기다리는 이유를 한 번 알린다 — beat 에는 글을 싣는 칸이 따로 없어 tool(60자까지)에 넣는다
+      if (cliNow) void beat(key, { slugs: slugsFor(kind, out), kind, phase: 'start', tool: `${ENGINE_KO[cliNow]} 를 새 버전으로 올리는 중이에요. 끝나면 바로 시작해요.` })
+      await cliBusy
+    }
     // 라운드 일: PES 에 등록된 키로 조사한다 — 키를 받아 중계를 열고, AI 에는 중계 주소 · 이 실행의 토큰 · 도구별 키 수만 준다
     const round = isRound(kind)
     const tk = round ? await this.vault.keys() : null
@@ -675,7 +682,7 @@ class Account {
     effort = okEffort(effort)
     // Codex 「기본」: PES 화면이 보여 주는 기본 모델(내 설정의 model)로 돌린다 — 라운드 · 채팅 · 다듬기 모두
     if (engine === 'codex' && !okModel(pick)) pick = codexModel()
-    const slugs = slugsOf(out, kind === 'chat' ? ['chats'] : kind === 'polish' ? ['polish'] : kind === 'enrich' ? [] : ['start', 'new', 'open', 'review'])
+    const slugs = slugsFor(kind, out)
     const label = `[${this.label}] ${kind === 'chat' ? '채팅 답' : kind === 'polish' ? '스킬대로 다듬기' : kind === 'enrich' ? '내 자료 다듬기' : ENGINE_KO[engine]}`
     const bin = await ensureEngine(engine)
     if (!bin) { this.log(`${ENGINE_KO[engine]} 를 찾지 못해 실행하지 못했어요`); void beat(key, { slugs, kind, phase: 'error', error: cli.stuck(engine) ? `${ENGINE_KO[engine]} 를 쓰던 버전으로 되돌리는 중이에요 — 터미널에서 쓰고 있으면 닫고 잠시 뒤 다시 해 주세요` : `이 컴퓨터에 ${ENGINE_KO[engine]} 가 없어요 — 설치 스크립트를 다시 실행해 주세요` }); return }

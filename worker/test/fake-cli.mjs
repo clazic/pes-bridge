@@ -36,13 +36,14 @@ if (process.argv[1].endsWith('fake-cli.mjs')) {
     const prefix = a[a.indexOf('--prefix') + 1], dir = join(prefix, ...(win ? [] : ['lib']), 'node_modules', ...pkg.split('/')), had = existsSync(dir), back = /^\d/.test(want) && want !== p.to && had
     if (p.fail) { await wait(p.slow); die(p.fail) }
     if (p.failBack && back) { rmSync(dir, { recursive: true, force: true }); die('npm error network') }
+    if (!win) process.title = `npm install ${pkg}` // 진짜 npm 도 제 이름을 바꿔 ps 에 폴더가 보이지 않는다
     if (p.same && had) process.exit(0)
     rmSync(dir, { recursive: true, force: true }); await wait(p.slow)
     const ver = p.lower ?? (/^\d/.test(want) ? want : p.to), shell = k === 'claude' && rc['ignore-scripts'] || /optional/.test(rc.omit ?? '')
-    npmPut(prefix, win, k, { ...(back ? { version: want } : next(p, ver)), ...(shell ? { broken: true } : {}) })
+    npmPut(prefix, win, k, { ...(back ? { version: want } : next(p, ver)), ...(shell ? { broken: true } : {}), ...(p.part ? { broken: true, optionalDependencies: { [`${pkg}-this-pc`]: ver } } : {}) }) // part: 이 컴퓨터용 실행 파일을 받지 못했는데 끝 코드는 0
     process.exit(0)
   }
-  if (me.broken) die('Error: native binary not installed.')
+  if (me.broken) die('Error: cannot run')
   if (a[0] === '--version') { out(kind === 'claude' ? `${me.version} (Claude Code)` : `codex-cli ${me.version}`); process.exit(0) }
   const mute = () => { const p = plan(); if (!(p.muteHelp > 0) || me.version !== p.to) return; writeFileSync(process.env.PES_FAKE_PLAN, JSON.stringify({ ...p, muteHelp: p.muteHelp - 1 })); die('Error: try again') }
   const help = (l) => { mute()
