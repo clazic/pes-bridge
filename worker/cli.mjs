@@ -19,14 +19,21 @@ const KO = { 'claude-code': 'Claude Code', codex: 'Codex' }
 const BIN = { 'claude-code': 'claude', codex: 'codex' }
 
 /**
- * Windows 의 .cmd · .bat(npm 으로 깐 프로그램)은 바로 띄울 수 없다 — Node 가 그 자리에서 EINVAL 을 던진다. cmd.exe 로 띄우고, 빈칸이 든 경로 · 인자가 깨지지 않게 따옴표로 싼다.
- * 돌려주는 것: [파일, 인자, 더할 옵션]. 그 밖에는 받은 그대로
+ * Windows 의 .cmd · .bat(npm 으로 깐 프로그램)은 바로 띄울 수 없다 — Node 가 그 자리에서 EINVAL 을 던진다. cmd.exe 로 띄우되, 인자가 글자 그대로 닿게 싼다.
+ * 싸는 법은 Rust 표준 라이브러리(append_bat_arg)와 같다: 인자마다 따옴표로 싸 & | < > ^ 를 글자로 두고, 안의 " 는 "" 로, %이름% 은 풀리지 않게 %%cd:~,% 로 바꾼다.
+ * 줄바꿈이 든 인자는 cmd.exe 가 줄을 끊으므로 받지 않는다(던진다). 돌려주는 것: [파일, 인자, 더할 옵션]. 그 밖에는 받은 그대로
  */
 export function cmdLine(bin, args, win = process.platform === 'win32') {
   if (!win || !/\.(cmd|bat)$/i.test(bin)) return [bin, args, {}]
-  const q = (a) => `"${String(a).replace(/"/g, '""')}"`
-  return [process.env.comspec || 'cmd.exe', ['/d', '/s', '/c', `"${[bin, ...args].map(q).join(' ')}"`], { windowsVerbatimArguments: true }]
+  const q = (v) => {
+    const a = String(v)
+    if (/[\r\n\0]/.test(a)) throw new Error('줄바꿈이 든 인자는 넘길 수 없어요')
+    return `"${a.replace(/(\\*)("|$)/g, (_, b, e) => b + b + (e && '""')).replace(/%/g, '%%cd:~,%')}"`
+  }
+  return [process.env.comspec || 'cmd.exe', ['/e:ON', '/v:OFF', '/d', '/s', '/c', `"${[bin, ...args].map(q).join(' ')}"`], { windowsVerbatimArguments: true }]
 }
+/** codex login status 의 글 → 로그인됨(「Not logged in」 은 아니다) */
+export const codexIn = (t) => /logged in/i.test(t) && !/not logged in/i.test(t)
 
 /** 버전 글자(「2.1.358 (Claude Code)」 · 「codex-cli 0.180.0」 · 「rust-v0.180.0」)에서 번호만. 없으면 '' */
 export const verOf = (s) => /\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.]{0,19})?/.exec(String(s ?? ''))?.[0] ?? ''
@@ -184,7 +191,7 @@ export function createCli(o) {
     const root = h.prefix.replace(/\//g, '\\').toLowerCase()
     return r.out.split(/\r?\n/).some((l) => l.trim().replace(/\//g, '\\').toLowerCase().startsWith(root + '\\'))
   }
-  const loggedIn = async (e, bin) => { const r = await run(bin, e === 'codex' ? ['login', 'status'] : ['auth', 'status'], 60_000), t = r.out + r.err; return e === 'codex' ? /logged in/i.test(t) && !/not logged in/i.test(t) : /"loggedIn":\s*true/.test(t) }
+  const loggedIn = async (e, bin) => { const r = await run(bin, e === 'codex' ? ['login', 'status'] : ['auth', 'status'], 60_000), t = r.out + r.err; return e === 'codex' ? codexIn(t) : /"loggedIn":\s*true/.test(t) }
   /** 도움말에 없는 인자들 */
   async function lacks(e, bin) {
     const miss = []

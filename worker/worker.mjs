@@ -27,7 +27,7 @@ import { homedir, hostname, userInfo, networkInterfaces, tmpdir, platform as osP
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Vault, Relay, RELAY_TOOLS, jevAsk } from './relay.mjs'
-import { createCli, cmdLine } from './cli.mjs'
+import { createCli, cmdLine, codexIn } from './cli.mjs'
 
 const BASE = process.env.PES_BASE || 'https://pes.seliq.kr'
 const DIR = join(homedir(), '.config', 'pes-bridge')
@@ -123,9 +123,9 @@ async function ensureEngine(engine) {
     if (!npm) { log(`${ENGINE_KO[engine]} 가 없는데 npm 도 없어 설치하지 못했어요 — 설치 스크립트를 다시 실행해 주세요`); return null }
     log(`${ENGINE_KO[engine]} 가 없어 설치해요 (npm ${pkg})`)
     const args = ['install', '-g', pkg, ...(WIN ? [] : ['--prefix', RT])]
-    const r = await new Promise((res) => execFile(npm, args, { env: process.env, shell: WIN && /\.(cmd|bat)$/i.test(npm), windowsHide: true, timeout: 15 * 60_000, maxBuffer: 8 << 20 }, (e, so, se) => res({ e, se })))
+    const r = await exec(npm, args, 15 * 60_000)
     const got = which(bin)
-    log(got ? `${ENGINE_KO[engine]} 를 설치했어요 (${got}) — 처음 한 번 터미널에서 로그인해 주세요: ${ENGINE_LOGIN[engine]}` : `${ENGINE_KO[engine]} 를 설치하지 못했어요: ${String(r.e?.message ?? r.se ?? '').trim().split('\n').pop()?.slice(0, 200)}`)
+    log(got ? `${ENGINE_KO[engine]} 를 설치했어요 (${got}) — 처음 한 번 터미널에서 로그인해 주세요: ${ENGINE_LOGIN[engine]}` : `${ENGINE_KO[engine]} 를 설치하지 못했어요: ${(r.err.trim().split(/\r?\n/).pop() || `끝 코드 ${r.code}`).slice(0, 200)}`)
     return got
   })().finally(() => { delete installing[engine] })
   return installing[engine]
@@ -198,8 +198,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const TOOLS = join(HERE, WIN ? 'tools.ps1' : 'tools.sh')
 // 던지지 않는다 — Windows 에서 npm 으로 깐 AI(.cmd)는 execFile 로 바로 띄우면 그 자리에서 EINVAL 을 던진다(그래서 cmdLine 으로 cmd.exe 를 거친다)
 const exec = (cmd, args, ms) => new Promise((res) => {
-  const [f, a, x] = cmdLine(cmd, args)
-  try { execFile(f, a, { timeout: ms, maxBuffer: 16 << 20, env: process.env, windowsHide: true, ...x }, (e, out, err) => res({ code: e ? (e.code ?? 1) : 0, out: String(out ?? ''), err: String(err ?? '') })) } catch (e) { res({ code: 1, out: '', err: String(e?.message ?? e) }) }
+  try { const [f, a, x] = cmdLine(cmd, args); execFile(f, a, { timeout: ms, maxBuffer: 16 << 20, env: process.env, windowsHide: true, ...x }, (e, out, err) => res({ code: e ? (e.code ?? 1) : 0, out: String(out ?? ''), err: String(err ?? '') })) } catch (e) { res({ code: 1, out: '', err: String(e?.message ?? e) }) }
 })
 const tools = (cmd, ms) => (WIN ? exec('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', TOOLS, cmd], ms) : exec('/bin/sh', [TOOLS, cmd], ms))
 const KEYS_HINT = WIN ? `PowerShell 에서 powershell -ExecutionPolicy Bypass -File "${TOOLS}" keys` : `터미널에서 sh "${TOOLS}" keys`
@@ -318,7 +317,7 @@ async function readCatalog() {
       if (ms.length) list.codex = ms.map((m) => ({ id: m.slug, name: m.display_name, note: m.description, efforts: (m.supported_reasoning_levels ?? []).map((x) => codexEffort(typeof x === 'string' ? x : x?.effort)).filter(Boolean), effort: codexEffort(m.default_reasoning_level) }))
     } catch {}
     if (!list.codex) log(`Codex 의 모델 목록을 읽지 못했어요: ${(r.err.trim().split(/\r?\n/).pop() || `끝 코드 ${r.code}`).slice(0, 200)}`)
-    ready.codex = /logged in/i.test(((r) => r.out + r.err)(await exec(cx, ['login', 'status'], 30_000)))
+    ready.codex = codexIn(((r) => r.out + r.err)(await exec(cx, ['login', 'status'], 30_000)))
     def.codex = codexModel()
   }
   const oc = which('opencode')
@@ -353,7 +352,7 @@ const cli = createCli({
 })
 let cliBusy = null, cliVers = '' // cliBusy: 올리는 중(끝나면 풀린다) — 그동안 AI 를 새로 띄우지 않는다
 /** 앞서 기억한 「이 AI 가 할 수 있는 것」을 잊는다 — 버전이 바뀌면 다시 본다 */
-const forget = () => { restrictOk = false; restrictWarned = false; profileOk = null; catalog = null }
+const forget = () => { restrictOk = false; restrictWarned = false; profileOk = null; effortOk = null; catalog = null }
 /** 이 컴퓨터의 AI 버전 {AI: {ver, latest, state, how}}. 사용자가 직접 올려 버전이 바뀌었을 때도 기억을 버린다 */
 async function cliInfo() {
   if (cliBusy) await cliBusy
@@ -443,6 +442,12 @@ async function canProfile(bin) {
   if (profileOk == null) { const r = await exec(bin, ['sandbox', '--help'], 30_000); profileOk = /--permission-profile\b/.test(r.out + r.err); if (!profileOk) log('이 Codex 에는 권한 프로필이 없어 파일 읽기 범위를 좁히지 못해요 — Codex 를 업데이트해 주세요(codex update)') }
   return profileOk
 }
+// Codex 의 --effort(0.180.0 부터 권하는 방법)가 있는 판인지 — 없으면 -c model_reasoning_effort 로 넘긴다
+let effortOk = null
+async function canEffort(bin) {
+  if (effortOk == null) { const r = await exec(bin, ['exec', '--help'], 30_000); effortOk = /--effort\b/.test(r.out + r.err) }
+  return effortOk
+}
 // ── 멈춤 감지 ── 10초마다 보내는 신호는 AI 출력이 최근(QUIET_MS)에 있었을 때만 보낸다 — 출력이 끊기면 신호도 끊겨 화면이 「멈춤」이 된다.
 // 출력 없이 IDLE_MS 가 지나거나 한 번 실행이 MAX_MS 를 넘으면 프로세스를 끝내고 error 로 알린다(그래야 그 계정의 다음 일이 막히지 않는다).
 const mins = (name, d) => { const v = Number(process.env[name]); return (Number.isFinite(v) && v > 0 ? v : d) * 60_000 }
@@ -458,7 +463,8 @@ function killTree(p) {
 }
 function runAgent(engine, bin, prompt, args, { key, kind, slugs, label, cwd, env }) {
   return new Promise((resolve) => {
-    const p = spawn(bin, args, { cwd: cwd ?? DIR, stdio: ['pipe', 'pipe', 'pipe'], env: env ?? process.env, windowsHide: true, shell: WIN && /\.(cmd|bat)$/i.test(bin) })
+    const [f, a, x] = cmdLine(bin, args)
+    const p = spawn(f, a, { cwd: cwd ?? DIR, stdio: ['pipe', 'pipe', 'pipe'], env: env ?? process.env, windowsHide: true, ...x })
     let phase = 'start', tool = null, sent = 0, buf = '', err = null, errTail = '', last = ''
     const began = Date.now(), max = MAX_MS[kind] ?? MAX_MS.round
     let seen = began, killed = null
@@ -666,7 +672,7 @@ class Account {
         // PES 도구 가운데 쓰는 것(answer_chat · merge_items …)은 Codex 가 승인을 묻는다 — 물을 사람이 없으니 PES 서버 도구는 승인 없이 쓰게 한다
         '-c', 'mcp_servers.pes.default_tools_approval_mode="approve"',
         ...(round && local ? ['-c', `mcp_servers.pes_local.url="${local}"`, '-c', 'mcp_servers.pes_local.default_tools_approval_mode="approve"'] : [])]
-      const head = ['exec', '--json', '--skip-git-repo-check', '--ignore-user-config', '-c', 'approval_policy="never"', ...(okModel(pick) ? ['-m', pick] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : [])] // -m · model_reasoning_effort: PES 「단계별 모델」에서 고른 모델 · effort
+      const head = ['exec', '--json', '--skip-git-repo-check', '--ignore-user-config', '-c', 'approval_policy="never"', ...(okModel(pick) ? ['-m', pick] : []), ...(effort ? (await canEffort(bin)) ? ['--effort', effort] : ['-c', `model_reasoning_effort="${effort}"`] : [])] // -m · effort: PES 「단계별 모델」에서 고른 모델 · effort
       if (await canProfile(bin)) {
         const home = homedir().replace(/\\/g, '/'), fs = { ':root': 'read', [home]: 'deny', ':workspace_roots': 'write', ':tmpdir': 'write' }
         if (round) {
@@ -991,13 +997,13 @@ if (process.argv.includes('--check')) {
   for (const l of st) log(`  ${l}`)
   await egoCheck()
   // Codex · OpenCode: 있는지 · 로그인했는지(없으면 실행할 때 npm 으로 받는다)
-  const out = (b, a) => new Promise((res) => execFile(b, a, { timeout: 30_000, shell: WIN && /\.(cmd|bat)$/i.test(b), windowsHide: true }, (e, so, se) => res(`${so ?? ''}${se ?? ''}`.trim())))
+  const out = async (b, a) => { const r = await exec(b, a, 30_000); return `${r.out}${r.err}`.trim() }
   for (const e of ['codex', 'opencode']) {
     const b = which(ENGINE_BIN[e])
     if (!b) { log(`${ENGINE_KO[e]}: 없음 — 이 엔진을 고른 계정이 일을 받으면 npm 으로 설치해요`); continue }
     const v = (await out(b, ['--version'])).split('\n')[0]
     const auth = e === 'codex' ? await out(b, ['login', 'status']) : await out(b, ['auth', 'list'])
-    const ok = e === 'codex' ? /logged in/i.test(auth) : /stored|oauth|api/i.test(auth)
+    const ok = e === 'codex' ? codexIn(auth) : /stored|oauth|api/i.test(auth)
     log(`${ENGINE_KO[e]}: ${b} ${v} · ${ok ? '로그인됨' : `로그인 필요 — ${ENGINE_LOGIN[e]}`}`)
   }
   migrate()

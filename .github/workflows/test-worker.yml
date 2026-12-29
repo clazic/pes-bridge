@@ -1,0 +1,27 @@
+# worker/ 시험 — macOS · Windows. 비밀값은 쓰지 않는다.
+#   test: 가짜 프로그램으로 보는 시험(worker/test/*.test.mjs) · real: 진짜 Claude Code · Codex 를 깔아 보는 확인(worker/test/real.mjs — 로그인 없이)
+name: test worker
+on:
+  push: { paths: ['worker/**', '.github/workflows/test-worker.yml'] }
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: 'test-worker-${{ github.ref }}', cancel-in-progress: true }
+jobs:
+  test:
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], suite: [bridge, cli] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 26 }
+      - run: node --test worker/test/${{ matrix.suite }}.test.mjs
+  real:
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], what: ['run', 'up claude npm', 'up claude native', 'up codex npm', 'up codex native'] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 26 }
+      - run: node worker/test/real.mjs ${{ matrix.what }}

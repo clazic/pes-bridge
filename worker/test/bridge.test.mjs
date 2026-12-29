@@ -2,21 +2,23 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { bridge, calls, put, script, tempHome, until } from './kit.mjs'
+import { bridge, calls, put, REAL_WIN, script, tempHome, until } from './kit.mjs'
 import { fakePes } from './fake-pes.mjs'
 
+// 진짜 Windows 에서는 Windows 갈래를 흉내 없이, 양쪽에 다 있는 규칙은 Windows 설치 꼴로 돌린다
+const W = REAL_WIN, [CL, CX] = W ? ['native-win', 'npm-win'] : ['native', 'npm']
 const src = process.env.PES_TEST_SRC // 고치기 전 판의 worker 폴더를 주면 그것으로 돌린다(재현용)
 async function start(t, setup, o = {}) {
   const home = tempHome(), pes = await fakePes(o.pes)
   const made = setup(home)
-  const b = bridge(home, pes, { ...o, ...(src ? { src } : {}) })
+  const b = bridge(home, pes, { win: W, ...o, ...(src ? { src } : {}) })
   if (o.plan) b.plan(o.plan)
   t.after(() => { b.stop(); pes.close(); if (process.env.PES_TEST_LOG) console.log(b.out) })
   return { home, pes, b, made }
 }
 
 // 시험마다 홈 · 서버가 따로라 함께 돌린다
-describe('브리지', { concurrency: 4 }, () => {
+describe('브리지', { concurrency: 6 }, () => {
 test('Windows: Codex · OpenCode 가 npm 으로 깔려 .cmd 여도 모델 목록을 올린다', async (t) => {
   const { pes } = await start(t, (h) => { put(h, 'claude', 'native-win', '2.1.358'); put(h, 'codex', 'npm-win', '0.180.0') }, { win: true })
   const m = await until(() => pes.models[0], 8000, '모델 목록')
@@ -29,61 +31,95 @@ test('Windows: Claude Code 도 npm(.cmd)으로 깔린 컴퓨터', async (t) => {
   const m = await until(() => pes.models[0], 8000, '모델 목록')
   assert.deepEqual(m.list['claude-code'].map((x) => x.id), ['opus'])
 })
-test('macOS: 모델 목록을 올린다', async (t) => {
+test('macOS: 모델 목록을 올린다', { skip: W }, async (t) => {
   const { pes } = await start(t, (h) => { put(h, 'claude', 'native', '2.1.358'); put(h, 'codex', 'npm', '0.180.0') })
   const m = await until(() => pes.models[0], 8000, '모델 목록')
   assert.deepEqual(Object.keys(m.list).sort(), ['claude-code', 'codex', 'opencode'])
 })
 if (!src) {
 const C = 'https://downloads.claude.ai/claude-code-releases/latest', X = 'https://registry.npmjs.org/@openai/codex/latest'
-const old = (h) => { put(h, 'claude', 'native', '2.1.300'); put(h, 'codex', 'npm', '0.180.0') }
-const NET = { [C]: '2.1.358', [X]: { version: '0.180.0' } }, FAST = { PES_BRIDGE_TICK_MS: '100' }
+// 올릴 것: macOS 는 공식 설치 Claude Code, Windows 는 npm Claude Code
+const CK = 'claude-code', old = (h) => { put(h, 'claude', W ? 'npm-win' : 'native', '2.1.300'); put(h, 'codex', CX, '0.180.0'); if (W) script(join(h, '.pes', 'runtime', 'node', 'npm.cmd'), 'npm', 'x') }
+const NET = { [C]: '2.1.358', [X]: { version: '0.180.0' }, 'https://registry.npmjs.org/@anthropic-ai/claude-code/latest': { version: '2.1.358' } }, UP = W ? 'install' : 'update', FAST = { PES_BRIDGE_TICK_MS: '100' }
 const did = (b, w) => calls(b.log).filter((c) => c.a[0] === w)
 const spawned = (b) => calls(b.log).filter((c) => c.kind === 'claude' && c.a.includes('--mcp-config')) // 일로 띄운 claude
 
+// ── 일 띄우기 ── 진짜로 도는 AI 처럼 표준 입력으로 지시문을 받고, 브리지가 만든 인자를 그대로 받는지
+const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
+const round = (engine) => ({ pes: { engine, work: () => ({ new: [{ slug: 'p', stage: 'plan', engine, model: engine === 'codex' ? 'gpt-new' : 'opus[1m]', effort: 'low' }] }) } }) // 브리지는 한 번 띄운 뒤 새 알림이 있어야 다시 본다
+// macOS 의 killTree 는 AI 자신만 끈다(그 아래 명령은 남을 수 있다 — 원래 동작). Windows 는 cmd.exe → node → AI 라 아래까지 모두 꺼져야 한다
+for (const win of W ? [true] : [true, false])
+  test(`응답이 없으면 멈춘다: ${win ? 'Windows — .cmd 아래까지 모두 꺼진다' : 'macOS — AI 가 꺼진다'}`, async (t) => {
+    const { b } = await start(t, (h) => { put(h, 'claude', win ? 'native-win' : 'native', '2.1.358'); put(h, 'codex', win ? 'npm-win' : 'npm', '0.180.0') }, { net: NET, win, env: { PES_FAKE_HANG: '1', PES_BRIDGE_IDLE_MIN: '0.05' }, ...round('codex') })
+    const p = await until(() => calls(b.log).find((c) => c.kind === 'prompt'), 15_000, '지시문'); t.after(() => { for (const x of p.pids) try { process.kill(x, 'SIGKILL') } catch {} })
+    assert.equal(p.pids.length, 2); assert.ok(p.pids.every(alive))
+    await until(() => /응답이 없어 멈췄어요 — 끝내요/.test(b.out), 20_000, '멈춤'); await until(() => !(win ? p.pids : p.pids.slice(0, 1)).some(alive), 10_000, '꺼짐')
+  })
 test('버전을 모델 목록과 함께 알리고, Codex 의 persistent 는 목록에서 뺀다', async (t) => {
   const { pes } = await start(t, old, { net: NET, env: { PES_BRIDGE_NO_AI_UPDATE: '1' } })
   const m = await until(() => pes.models[0], 8000, '모델 목록')
-  assert.deepEqual(m.cli, { 'claude-code': { ver: '2.1.300', latest: '2.1.358', state: 'manual', how: 'native' }, codex: { ver: '0.180.0', latest: '0.180.0', state: 'ok', how: 'npm' } })
+  assert.deepEqual(m.cli, { 'claude-code': { ver: '2.1.300', latest: '2.1.358', state: 'manual', how: W ? 'npm' : 'native' }, codex: { ver: '0.180.0', latest: '0.180.0', state: 'ok', how: 'npm' } })
   assert.deepEqual(m.list.codex[0].efforts, ['low', 'ultra'])
 })
 test('모델 목록이 비어도 버전은 알리고 로그를 남긴다', async (t) => {
-  const { pes, b } = await start(t, (h) => { put(h, 'claude', 'native', '2.1.358', { noModels: true }); put(h, 'codex', 'npm', '0.180.0', { noModels: true }); }, { net: NET, noOpencode: true })
+  const { pes, b } = await start(t, (h) => { put(h, 'claude', CL, '2.1.358', { noModels: true }); put(h, 'codex', CX, '0.180.0', { noModels: true }); }, { net: NET, noOpencode: true })
   const m = await until(() => pes.models[0], 8000, '버전')
   assert.deepEqual(m.list, {}); assert.equal('ready' in m, false); assert.equal(m.cli.codex.ver, '0.180.0')
   assert.match(b.out, /모델 목록이 비어 있어/); assert.match(b.out, /Codex 의 모델 목록을 읽지 못했어요: models unavailable/)
 })
 for (const [name, env] of [['PES_BRIDGE_NO_AI_UPDATE=1', { PES_BRIDGE_NO_AI_UPDATE: '1' }], ['PES_BRIDGE_NO_UPDATE=1', { PES_BRIDGE_NO_UPDATE: '1' }], ['시험 모드', { PES_BRIDGE_TEST: '1' }]])
-  test(`올리지 않는다: ${name}`, async (t) => { const { pes, b } = await start(t, old, { net: NET, env: { ...FAST, ...env }, plan: { to: '2.1.358' } }); await until(() => pes.models[0]); await new Promise((r) => setTimeout(r, 1000)); assert.equal(did(b, 'update').length, 0) })
+  test(`올리지 않는다: ${name}`, async (t) => { const { pes, b } = await start(t, old, { net: NET, env: { ...FAST, ...env }, plan: { to: '2.1.358' } }); await until(() => pes.models[0]); await new Promise((r) => setTimeout(r, 1000)); assert.equal(did(b, UP).length, 0) })
 test('일이 없으면 올리고, 바뀐 버전을 바로 알린다', async (t) => {
   const { pes, b } = await start(t, old, { net: NET, env: FAST, plan: { to: '2.1.358' } })
   const m = await until(() => pes.models.find((x) => x.cli['claude-code'].ver === '2.1.358'), 15_000, '새 버전')
-  assert.equal(pes.models[0].cli['claude-code'].state, 'wait'); assert.equal(m.cli['claude-code'].state, 'ok'); assert.equal(did(b, 'update').length, 1)
+  assert.equal(pes.models[0].cli['claude-code'].state, 'wait'); assert.equal(m.cli['claude-code'].state, 'ok'); assert.equal(did(b, UP).length, 1)
 })
 test('일하는 중에는 올리지 않고, 끝난 뒤에 올린다', async (t) => {
   let left = 1
   const { pes, b } = await start(t, old, { net: NET, env: { ...FAST, PES_FAKE_RUN_MS: '3000' }, plan: { to: '2.1.358' }, pes: { work: () => (left ? { chats: [{ slug: 'p', id: 1 }] } : {}) } })
   await until(() => spawned(b).length, 8000, '채팅 답 시작'); left = 0
-  await until(() => pes.models[0]); await new Promise((r) => setTimeout(r, 1000)); assert.equal(did(b, 'update').length, 0)
-  await until(() => did(b, 'update').length, 10_000, '올리기')
-  assert.ok(did(b, 'update')[0].t - spawned(b)[0].t >= 3000)
+  await until(() => pes.models[0]); await new Promise((r) => setTimeout(r, 1000)); assert.equal(did(b, UP).length, 0)
+  await until(() => did(b, UP).length, 10_000, '올리기')
+  assert.ok(did(b, UP)[0].t - spawned(b)[0].t >= 3000)
 })
 test('올리는 동안 들어온 일은 끝난 뒤에 시작한다', async (t) => {
   let left = 0
   const { pes, b } = await start(t, old, { net: NET, env: FAST, plan: { to: '2.1.358', slow: 2500 }, pes: { work: () => (left ? { chats: [{ slug: 'p', id: 1 }] } : {}) } })
-  const up = await until(() => did(b, 'update')[0], 10_000, '올리기'); left = 1; pes.notify('p chat')
+  const up = await until(() => did(b, UP)[0], 10_000, '올리기'); left = 1; pes.notify('p chat')
   const s = await until(() => spawned(b)[0], 10_000, '채팅 답'); left = 0
   assert.ok(s.t - up.t >= 2500, `${s.t - up.t}`); assert.match(b.out, /끝나면 시작해요/)
 })
 test('올리다 실패하면 쓰던 버전으로 일하고, 실패를 되풀이하지 않는다', async (t) => {
   let left = 0
   const { pes, b } = await start(t, old, { net: NET, env: FAST, plan: { fail: 'network down' }, pes: { work: () => (left ? { chats: [{ slug: 'p', id: 1 }] } : {}) } })
-  await until(() => pes.models.find((x) => x.cli['claude-code'].state === 'failed'), 15_000, 'failed'); await new Promise((r) => setTimeout(r, 1000)); assert.equal(did(b, 'update').length, 1)
+  await until(() => pes.models.find((x) => x.cli['claude-code'].state === 'failed'), 15_000, 'failed'); await new Promise((r) => setTimeout(r, 1000)); assert.equal(did(b, UP).length, 1)
   left = 1; pes.notify('p chat'); await until(() => pes.beats.some((x) => x.phase === 'done'), 10_000, '채팅 답'); left = 0
 })
 test('Windows: 일이 없으면 npm 으로 깐 Codex 를 올린다', async (t) => {
   const { pes, b } = await start(t, (h) => { put(h, 'claude', 'native-win', '2.1.358'); put(h, 'codex', 'npm-win', '0.172.0'); script(join(h, '.pes', 'runtime', 'node', 'npm.cmd'), 'npm', 'x') }, { win: true, net: NET, env: FAST, plan: { to: '0.180.0' } })
   await until(() => pes.models.find((x) => x.cli.codex.ver === '0.180.0'), 15_000, '새 버전'); assert.equal(did(b, 'install').length, 1)
+})
+for (const [name, win, claude, extra, flag] of [['--effort 가 있는 Codex', W, CL, {}, true], ['--effort 가 없는 옛 Codex', W, CL, { noFlag: '--effort' }, false], ...(W ? [] : [['Windows 흉내', true, 'native-win', {}, true]])])
+  test(`Codex 일 띄우기: ${name}`, async (t) => {
+    const { b, pes } = await start(t, (h) => { put(h, 'claude', claude, '2.1.358'); put(h, 'codex', win ? 'npm-win' : 'npm', '0.180.0', extra) }, { net: NET, win, ...round('codex') })
+    const p = await until(() => calls(b.log).find((c) => c.kind === 'prompt'), 15_000, '지시문'); await until(() => pes.beats.some((x) => x.phase === 'done'), 10_000, '끝')
+    const a = calls(b.log).find((c) => c.kind === 'codex' && c.a[0] === 'exec' && c.a[1] !== '--help').a
+    assert.ok(p.text.startsWith('너는 PES(정책 연구보고서 작성 서비스)')); assert.ok(p.text.includes('\n7) 처리한 뒤') && p.text.includes('「확인하지 못함」') && p.text.trimEnd().endsWith('이 프로젝트만 본다.'))
+    assert.ok(a.includes('shell_environment_policy.exclude=["PES_MCP_TOKEN"]'), a.join(' ')); assert.ok(a.includes(`mcp_servers.pes.url="${pes.base}/mcp"`)); assert.ok(a.includes('approval_policy="never"'))
+    assert.equal(a[a.indexOf('-m') + 1], 'gpt-new')
+    if (flag) assert.equal(a[a.indexOf('--effort') + 1], 'low'); else { assert.ok(a.includes('model_reasoning_effort="low"')); assert.equal(a.includes('--effort'), false) }
+  })
+for (const how of W ? ['npm-win', 'native-win'] : ['npm', 'npm-win'])
+  test(`Claude Code 일 띄우기: ${how}`, async (t) => {
+    const win = how.endsWith('win')
+    const { b, home } = await start(t, (h) => { put(h, 'claude', how, '2.1.358'); put(h, 'codex', win ? 'npm-win' : 'npm', '0.180.0') }, { net: NET, win, ...round('claude-code') })
+    const p = await until(() => calls(b.log).find((c) => c.kind === 'prompt'), 15_000, '지시문'), a = spawned(b)[0].a
+    assert.ok(p.text.includes('\n1) pes MCP 의 pending_work')); assert.equal(a[a.indexOf('--mcp-config') + 1], join(home, '.config', 'pes-bridge', 'accounts', 'a1', 'mcp.json'))
+    assert.ok(a.includes('--restricted') && a.includes('Bash(kosis:*)')); assert.equal(a[a.indexOf('--model') + 1], 'opus[1m]')
+  })
+test('로그아웃된 Codex 는 붙은 AI 로 알리지 않는다', async (t) => {
+  const { pes } = await start(t, (h) => { put(h, 'claude', CL, '2.1.358'); put(h, 'codex', CX, '0.180.0', { login: false }) }, { net: NET })
+  const m = await until(() => pes.models[0], 8000, '모델 목록'); assert.equal(m.ready.codex, false); assert.equal(m.ready[CK], true)
 })
 }
 })

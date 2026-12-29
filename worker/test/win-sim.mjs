@@ -1,4 +1,4 @@
-// 시험용 — macOS · Linux 에서 Windows 의 프로세스 띄우기를 흉내 낸다(진짜 Windows 가 아니다).
+// 시험용 — macOS · Linux 에서 Windows 의 프로세스 띄우기를 흉내 낸다(진짜 Windows 가 아니다). 진짜 Windows 에서 시험할 때는 흉내를 켜지 않고 그대로 띄운다.
 //   · .cmd · .bat 을 셸 없이 띄우면 Node 처럼 그 자리에서 EINVAL 을 던진다(node src/process_wrap.cc 의 IsWindowsBatchFile)
 //   · cmd.exe /d /s /c "…" 는 줄을 Windows 규칙으로 잘라 첫 낱말(가짜 .cmd — 실행 권한이 있는 스크립트)을 띄운다
 //   · powershell.exe · taskkill 은 흉내만 낸다
@@ -40,7 +40,8 @@ function resolve(file, args, opts) {
   if (/\.(cmd|bat)$/i.test(file)) throw einval(file)
   if (/cmd(\.exe)?$/i.test(file)) {
     if (!opts?.windowsVerbatimArguments) throw new Error('시험: cmd.exe 는 windowsVerbatimArguments 로 불러야 한다')
-    const t = splitArgs(args[args.length - 1].replace(/^"|"$/g, ''))
+    const line = args[args.length - 1].replace(/%%cd:~,%|%(\w+)%/g, (m, v) => (v ? process.env[v] ?? m : '%')) // cmd.exe 는 따옴표 안의 %이름% 도 푼다
+    const t = splitArgs(line.replace(/^"|"$/g, ''))
     return [t[0], t.slice(1)]
   }
   return [file, args]
