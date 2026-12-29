@@ -187,9 +187,10 @@ export function createCli(o) {
   /** Windows: npm 은 쓰는 중인 실행 파일을 바꾸지 못하고 반쯤 바꾸다 멈출 수 있다 — 사용자가 터미널에서 쓰고 있으면 건드리지 않는다 */
   async function inUse(e, h) {
     if (!win || h.how !== 'npm') return false
-    const r = await run('powershell.exe', ['-NoProfile', '-Command', `(Get-Process -Name '${BIN[e]}' -ErrorAction SilentlyContinue).Path`], 60_000)
-    const root = h.prefix.replace(/\//g, '\\').toLowerCase()
-    return r.out.split(/\r?\n/).some((l) => l.trim().replace(/\//g, '\\').toLowerCase().startsWith(root + '\\'))
+    // 경로 견주기는 PowerShell 안에서 하고 수만 받는다 — 한글 사용자 이름이 든 경로는 출력에서 글자가 깨진다. Get-Process 는 처음 부를 때 모듈을 훑느라 오래 걸릴 수 있어 .NET 으로 본다
+    const ps = `$n = 0; foreach ($p in [Diagnostics.Process]::GetProcessesByName('${BIN[e]}')) { try { if ($p.MainModule.FileName.StartsWith($env:PES_AI_ROOT, [StringComparison]::OrdinalIgnoreCase)) { $n++ } } catch {} }; $n`
+    const r = await run('powershell.exe', ['-NoProfile', '-Command', ps], 60_000, { ...process.env, PES_AI_ROOT: h.prefix.replace(/[\\/]+$/, '') + '\\' })
+    return Number(r.out.trim()) > 0
   }
   const loggedIn = async (e, bin) => { const r = await run(bin, e === 'codex' ? ['login', 'status'] : ['auth', 'status'], 60_000), t = r.out + r.err; return e === 'codex' ? codexIn(t) : /"loggedIn":\s*true/.test(t) }
   /** 도움말에 없는 인자들 */

@@ -121,7 +121,7 @@ test('원래 없던 인자 · 원래 로그아웃이면 되돌리지 않는다',
 test('Windows: 터미널에서 쓰는 중이면 건드리지 않고 한 시간 뒤에 다시 본다', async (t) => {
   const r = rig({ kind: 'codex', how: 'npm-win', win: true, ver: '0.172.0', net: LATEST, plan: { to: '0.180.0' } })
   const using = join(r.it.prefix, 'node_modules', '@openai', 'codex', 'vendor', 'codex.exe')
-  process.env.PES_SIM_PS = `echo '${using}'`
+  process.env.PES_SIM_PS = 'echo 1'
   if (W) { // 진짜로 그 자리의 codex.exe 를 띄워 둔다
     script(using, 'codex', 'none'); writeFileSync(using + '.args', `${process.execPath}\n-e "setInterval(() => {}, 1000)"\n`)
     const c = spawn(using, [], { stdio: 'ignore' }), over = new Promise((ok) => c.on('close', ok)); r.kill = () => { try { execFileSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore' }) } catch {} return over }; t.after(r.kill)
@@ -129,7 +129,7 @@ test('Windows: 터미널에서 쓰는 중이면 건드리지 않고 한 시간 �
   }
   await r.look(); assert.equal(await r.cli.upgrade(r.e), false); assert.equal(r.did('npm', 'install').length, 0); assert.equal(r.cli.next(), null)
   await r.kill?.()
-  process.env.PES_SIM_PS = "echo 'C:/Program Files/WindowsApps/Codex/codex.exe'"; r.t += 3_700_000; await r.look(); assert.equal(r.cli.next(), 'codex'); assert.equal(await r.cli.upgrade(r.e), true)
+  process.env.PES_SIM_PS = 'echo 0'; r.t += 3_700_000; await r.look(); assert.equal(r.cli.next(), 'codex'); assert.equal(await r.cli.upgrade(r.e), true)
 })
 test('Windows: claude update 가 claude.exe 를 옮겨 놓고 실패하면 이름을 되돌린다', async () => {
   const r = rig({ how: 'native-win', win: true, net: LATEST }); r.plan({ to: '2.1.358', lostExe: r.bin })

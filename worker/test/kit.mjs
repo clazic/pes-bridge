@@ -62,7 +62,7 @@ export function put(home, kind, how, version, extra = {}) {
     script(real, kind, pj); writeFileSync(pj, JSON.stringify(info)); const bin = join(home, '.local', 'bin', 'codex'); mkdirSync(dirname(bin), { recursive: true }); symlinkSync(real, bin)
     return { bin, info: pj }
   }
-  const bin = join(home, '.local', 'bin', kind), pj = join(home, `${kind}-other.json`); writeFileSync(pj, JSON.stringify(info)); return { bin: script(bin, kind, pj), info: pj }
+  const bin = join(home, '.local', 'bin', REAL_WIN ? `${kind}.exe` : kind), pj = join(home, `${kind}-other.json`); writeFileSync(pj, JSON.stringify(info)); return { bin: script(bin, kind, pj), info: pj }
 }
 export const calls = (f) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
 export const until = async (f, ms = 20_000, what = '') => { const t = Date.now(); for (;;) { const v = await f(); if (v) return v; if (Date.now() - t > ms) throw new Error(`기다리던 일이 없었다: ${what || f}`); await new Promise((r) => setTimeout(r, 50)) } }
