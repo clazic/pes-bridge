@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -52,17 +53,25 @@ function put() {
   else if (kind === 'codex') { const env = { CODEX_RELEASE: prev, CODEX_NON_INTERACTIVE: '1' }; console.log(W ? ps('irm https://chatgpt.com/codex/install.ps1 | iex', env) : sh('/bin/sh', ['-c', 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'], env)) }
   else if (existsSync(bin)) console.log(sh(bin, ['install', prev]))
   else console.log(W ? ps(`& ([scriptblock]::Create((irm https://claude.ai/install.ps1))) ${prev}`) : sh('/bin/bash', ['-c', `curl -fsSL https://claude.ai/install.sh | bash -s ${prev}`]))
-  assert.equal(version(), prev)
+}
+/** 앞 버전이 정말 깔릴 때까지 — Windows 의 Claude Code 는 파일을 바꾸지 못하고도 「깔았다」고 끝나는 때가 있다. 앞 시험이 남긴 프로그램이 있으면 그것은 브리지의 잘못이므로 다시 하지 않는다 */
+function ready() {
+  for (let i = 1; ; i++) {
+    put(); const v = version(); if (v === prev) return
+    console.log(`앞 버전을 깔지 못했다(${i}번째): ${v || '없음'}`, readdirSync(dirname(bin), { withFileTypes: true }).map((f) => `${f.name} ${f.isFile() ? lstatSync(join(dirname(bin), f.name)).size : ''}`))
+    if (W) { const left = ps(`Get-Process ${kind} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.StartTime) $($_.Path)" }`).trim(); assert.equal(left, '', '남은 프로그램이 없다') }
+    assert.ok(i < 3, `앞 버전 ${prev} 을 깔지 못했다`)
+  }
 }
 if (how === 'native') process.env.PATH = dirname(bin) + delimiter + process.env.PATH
-put(); console.log('실제 자리:', realpathSync(bin))
+ready(); console.log('실제 자리:', realpathSync(bin))
 const logs = [], state = join(tempHome(), 'cli.json')
-let part = false // 참이면 npm 이 이 컴퓨터용 실행 파일을 받지 못한 것처럼 하고 끝 코드 0 으로 끝나게 한다
+let part = null // 값이 있으면 새 버전을 받는 npm 에 이 환경을 준다 — 이 컴퓨터용 실행 파일만 주지 않는 저장소
 let spoil = false // 참이면 새 버전의 도움말에서 브리지가 쓰는 인자 하나를 지워 「인자가 없어진 새 버전」으로 보이게 한다 — 되돌리기는 진짜로 돈다
 const GONE = kind === 'claude' ? '--restricted' : '--ignore-rules'
 const make = () => createCli({ file: state, home, off: false, bin: (x) => (x === e && existsSync(bin) ? bin : null), npm: findNpm, cmdLine, codexIn, log: (s) => { logs.push(s); console.log(new Date().toISOString(), s) },
   spawn: (f, a, o) => {
-    const line = [f, ...a].join(' '), c = spawn(f, a, part && / install\b|"install"/.test(line) && line.includes('.pes-') ? { ...o, env: { ...o.env, npm_config_omit: 'optional' } } : o)
+    const line = [f, ...a].join(' '), c = spawn(f, a, part && / install\b|"install"/.test(line) && line.includes('.pes-') ? { ...o, env: { ...o.env, ...part } } : o)
     if (!spoil || !/--help/.test(line) || !(how === 'npm' ? line.includes('.pes-') : version() === latest)) return c
     const on = c.stdout.on.bind(c.stdout); let all = ''
     c.stdout.on = (ev, g) => { if (ev !== 'data') return on(ev, g); on('data', (d) => { all += d }); c.on('close', () => g(all.replaceAll(GONE, '--x'))); return c.stdout }
@@ -79,13 +88,16 @@ if (mode === 'up') {
   assert.equal(await c.upgrade(e), true); v = await look(c)
   assert.equal(v.state, 'ok'); assert.ok(cmpVer(v.ver, prev) > 0); assert.equal(existsSync(keepDir), false); console.log(`올리기 통과: ${prev} → ${v.ver}`)
   // 되돌리기 — 다시 앞 버전에서 시작해, 새 버전을 못 쓰는 것으로 만든다
-  put(); c = make(); assert.equal((await look(c)).ver, prev)
+  ready(); c = make(); assert.equal((await look(c)).ver, prev)
   spoil = true; await c.upgrade(e); spoil = false
   v = await look(c); assert.equal(v.ver, prev, '앞 버전으로 돈다'); assert.equal(v.state, 'failed'); assert.equal(v.how, how); assert.equal(v.guide, 'bad', '못 쓰는 버전을 받으라고 안내하지 않는다')
   assert.ok(logs.some((l) => l.includes('인자가 없어졌어요'))); if (how === 'native') assert.ok(logs.some((l) => /되돌렸어요/.test(l)))
   assert.equal(version(), prev); assert.equal(existsSync(keepDir), false); console.log(`되돌리기 통과: ${latest} → ${v.ver}`)
   if (how === 'npm') { // 실행 파일을 받지 못한 새 버전 — 쓰던 것은 그대로고, 그 버전을 굳히지 않는다
-    rmSync(state, { force: true }); logs.length = 0; c = make(); await look(c); part = true; await c.upgrade(e); part = false; v = await look(c)
+    let hid = 0; const reg = createServer((q, r) => { if (/(darwin|linux|win32)-[^/]*\.tgz$/.test(q.url)) { hid++; r.writeHead(404).end() } else r.writeHead(302, { location: `https://registry.npmjs.org${q.url}` }).end() })
+    await new Promise((ok) => reg.listen(0, '127.0.0.1', ok))
+    rmSync(state, { force: true }); logs.length = 0; c = make(); await look(c); part = { npm_config_registry: `http://127.0.0.1:${reg.address().port}/`, npm_config_cache: join(tempHome(), 'npm-cache') }; await c.upgrade(e); part = null; reg.close(); v = await look(c)
+    assert.ok(hid > 0, '실행 파일을 주지 않은 적이 있다')
     assert.ok(logs.some((l) => l.includes('실행 파일을 받지 못했어요')), logs.join('\n')); assert.deepEqual([v.ver, v.state, v.guide], [prev, 'failed', 'other']); assert.equal(version(), prev)
     const m = JSON.parse(readFileSync(state, 'utf8'))[e]; assert.equal(m.tried.bad, undefined); assert.equal(m.tried.part, true); assert.equal(existsSync(keepDir), false); console.log('실행 파일을 받지 못한 때 통과')
   }
@@ -107,7 +119,7 @@ async function back(what) {
   const v = version(); console.log(`== ${what}: 자리를 건드린 뒤 ${hurt} · 보관 폴더 ${mb(size)} · 다시 켠 뒤 ${v || '없음'}`)
   assert.ok(v === prev || (v === latest && !hurt && (!d || d.done)), `${what}: 버전 「${v}」`); assert.equal(existsSync(keepDir), false, '보관한 폴더가 남지 않는다'); assert.equal(c.pending(), false)
   await new Promise((ok) => setTimeout(ok, 5000)); assert.equal(version(), v, '남은 명령이 나중에 바꾸지 않는다'); assert.equal(existsSync(keepDir), false, '치운 폴더가 다시 생기지 않는다')
-  if (v !== prev) put()
+  if (v !== prev) ready()
   return { hurt, v }
 }
 console.log(`쓰던 것의 크기 ${mb(sizeOf(how === 'npm' ? join(dirname(keepDir), ...PKG[kind].split('/')) : kind === 'codex' ? /^(.*[\\/]releases[\\/][^\\/]+)/.exec(at0)[1] : at0))}`)
@@ -122,7 +134,7 @@ for (const ms of [500, 1500, 4000, 8000]) { // 받는 중
   await back(cut ? `올리기 시작 ${ms}ms 뒤 끊음` : `${ms}ms 전에 이미 끝남`)
 }
 assert.ok(cuts > 0, '한 번은 받는 중에 끊어야 한다')
-const n = await start(0).end; console.log(`파일을 바꾼 횟수 ${n}`); assert.ok(n > 8); assert.equal(version(), latest); put()
+const n = await start(0).end; console.log(`파일을 바꾼 횟수 ${n}`); assert.ok(n > 8); assert.equal(version(), latest); ready()
 let hurts = 0
 for (let at = Math.max(1, n - 9); at <= n; at++) { assert.equal(await start(at).end, 0, '꺼져야 한다'); if ((await back(`${at}/${n}번째 파일을 바꾸기 직전에 끊음`)).hurt) hurts++ }
 assert.ok(hurts >= 2, `자리를 건드린 뒤 끊은 횟수 ${hurts}`)
