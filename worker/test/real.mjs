@@ -109,7 +109,7 @@ for (const ms of [500, 1500, 4000, 8000]) { // 받는 중
   const r = start(0); await until(() => doing() || r.over, 180_000, '올리기 시작'); await new Promise((ok) => setTimeout(ok, ms))
   if (how === 'npm' && !r.over) {
     const l = JSON.parse(sh(findNpm(), ['ls', '-g', '--json', '--prefix', prefix])); assert.deepEqual(Object.keys(l.dependencies ?? {}), [PKG[kind]], 'npm 에 다른 패키지로 보이지 않는다')
-    if (!doing()?.moves) assert.equal(version(), prev, '받는 동안에도 쓰던 버전이 돈다')
+    const v = version(); if (!r.over && doing() && !doing().moves) assert.equal(v, prev, '받는 동안에도 쓰던 버전이 돈다') // 본 뒤에도 아직 받는 중일 때만
   }
   const cut = !r.over; r.p.kill('SIGKILL'); await r.end; if (cut) cuts++
   await back(cut ? `올리기 시작 ${ms}ms 뒤 끊음` : `${ms}ms 전에 이미 끝남`)

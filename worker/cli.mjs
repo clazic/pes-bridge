@@ -15,6 +15,7 @@
 import { spawn, execFile } from 'node:child_process'
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statfsSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { cp, rm } from 'node:fs/promises'
+import { uptime } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
 const DAY = 24 * 3_600_000
@@ -116,7 +117,7 @@ export function createCli(o) {
   const tell = (e, s) => { if (told[e] !== s) { told[e] = s; log(`${KO[e]}: ${s} — 브리지가 새 버전으로 올리지 않아요`) } return null }
 
   /** 명령 하나 — 던지지 않는다. 시간이 넘으면 자식까지 끈다(slow) */
-  function run(bin, args, ms, env = process.env) {
+  function run(bin, args, ms, env = process.env, born) {
     return new Promise((res) => {
       let out = '', err = '', done = false, slow = false, c = null
       const end = (code) => { if (done) return; done = true; clearTimeout(t); res({ code, out, err, slow }) }
@@ -129,6 +130,7 @@ export function createCli(o) {
       try {
         const [f, a, x] = o.cmdLine(bin, args, win)
         c = sp(f, a, { env, cwd: o.home, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !win, ...x })
+        born?.(c.pid) // 띄운 바로 뒤에 번호를 적어 둔다
       } catch (e) { err = String(e?.message ?? e); return end(1) }
       c.stdout.on('data', (d) => { if (out.length < 1 << 20) out += d }); c.stderr.on('data', (d) => { if (err.length < 1 << 20) err += d })
       c.on('error', (e) => { err += String(e?.message ?? e); end(1) }); c.on('close', (code) => end(code ?? 1))
@@ -362,7 +364,7 @@ export function createCli(o) {
     return login && !now ? { v, why: now === false ? '로그인이 풀렸어요' : '로그인을 확인하지 못했어요', bad: now === false } : { v }
   }
 
-  // ── 자리 바꾸기 · 되돌리기 ── doing: { dir(보관하는 폴더), was, to, how, bin, got(새 버전), moves(이것이 있으면 제자리를 건드렸을 수 있다), done(치우는 일만 남았다) }
+  // ── 자리 바꾸기 · 되돌리기 ── doing: { dir(보관하는 폴더), was, to, how, bin, got(새 버전), pid · at(올리는 명령의 번호 · 띄운 때), moves(이것이 있으면 제자리를 건드렸을 수 있다), done(치우는 일만 남았다) }
   //   moves: { at(제자리), old(보관한 자리), neu(새것 — npm) } · { at, link(링크 글) }
   /** 이름 바꾸기 — Windows 는 백신이 잠깐 붙잡을 수 있어 5초까지 다시 해 본다 */
   async function mv(a, b) { for (let i = 0; ; i++) { try { return renameSync(a, b) } catch (e) { if (!win || i >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e; await nap(250) } } }
@@ -400,12 +402,14 @@ export function createCli(o) {
     log(v ? `${KO[e]} 를 쓰던 버전(${v})으로 되돌렸어요` : `${KO[e]} 를 되돌렸지만 실행되지 않아요 — 직접 다시 설치해 주세요`)
     return v
   }
-  /** 브리지는 꺼졌는데 올리던 명령이 아직 돌면 끈다(되돌린 뒤에 다시 바꾸지 않게). 명령줄로 찾는다 — 브리지는 실행 파일의 온 길로 띄우므로 사용자가 친 명령과 구별된다 */
+  /** 브리지는 꺼졌는데 올리던 명령이 아직 돌면 끈다(되돌린 뒤에 다시 바꾸지 않게). 명령줄로 찾는다 — 브리지는 실행 파일의 온 길로 띄우므로 사용자가 친 명령과 구별된다.
+   *  Windows 는 브리지가 꺼지면 띄운 명령(codex update)만 함께 꺼지고 그것이 띄운 설치 프로그램은 남는다 — 적어 둔 번호가 부모이고 그때 만들어진 것도 찾는다. 번호는 다른 프로그램이 다시 쓸 수 있어, 그 번호가 살아 있거나 컴퓨터를 다시 켰으면 보지 않는다 */
   async function stop(d) {
     for (let i = 0; i < 3; i++) {
       let ids
       if (win) {
-        const ps = `foreach ($p in ([wmisearcher]'SELECT ProcessId, CommandLine FROM Win32_Process').Get()) { $c = [string]$p.CommandLine; if ($c.Contains($env:PES_AI_DIR) -or $c.Contains($env:PES_AI_BIN + ' update') -or $c.Contains($env:PES_AI_BIN + '" update')) { $p.ProcessId } }`
+        const pid = d.pid && Date.now() - uptime() * 1000 < d.at ? d.pid : 0
+        const ps = `$all = @(([wmisearcher]'SELECT ProcessId, ParentProcessId, CreationDate, CommandLine FROM Win32_Process').Get()); $live = $false; foreach ($p in $all) { if ($p.ProcessId -eq ${pid}) { $live = $true } }; $from = ([datetime]'1970-01-01').AddMilliseconds(${d.at || 0}); foreach ($p in $all) { $c = [string]$p.CommandLine; if ($c.Contains($env:PES_AI_DIR) -or $c.Contains($env:PES_AI_BIN + ' update') -or $c.Contains($env:PES_AI_BIN + '" update')) { $p.ProcessId } elseif (${pid} -and -not $live -and $p.ParentProcessId -eq ${pid}) { $t = [Management.ManagementDateTimeConverter]::ToDateTime($p.CreationDate).ToUniversalTime(); if ($t -ge $from.AddSeconds(-5) -and $t -le $from.AddMinutes(11)) { $p.ProcessId } } }`
         ids = (await run('powershell.exe', ['-NoProfile', '-Command', ps], 60_000, { ...process.env, PES_AI_DIR: d.dir, PES_AI_BIN: d.bin })).out.split(/\s+/).filter((x) => /^\d+$/.test(x))
         for (const x of ids) await run('taskkill', ['/pid', x, '/T', '/F'], 15_000)
       } else {
@@ -457,7 +461,7 @@ export function createCli(o) {
       if (!keep(e, { tried: { to, at: now() } })) { later[e] = now() + DAY; return no('올리는 일을 적어 둘 수 없어요') }
       if (!base.lack) return no('쓰던 버전의 도움말을 읽지 못했어요')
       log(`${KO[e]} 를 새 버전으로 올려요 (${was} → ${to})`)
-      const drop = async (why, bad, seen) => { await finish(e, d); return no(why, bad, seen) }, go = () => run(p.cmd[0], p.cmd[1], 10 * 60_000)
+      const drop = async (why, bad, seen) => { await finish(e, d); return no(why, bad, seen) }, go = () => run(p.cmd[0], p.cmd[1], 10 * 60_000, process.env, (pid) => write({ pid, at: Date.now() }))
       if (!write({})) return no('올리는 일을 적어 둘 수 없어요')
       try {
         await rm(p.dir, { recursive: true, force: true, maxRetries: 5 }); mkdirSync(p.npm ? p.root : p.dir, { recursive: true })
