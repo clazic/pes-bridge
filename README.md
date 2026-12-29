@@ -96,6 +96,16 @@ node ~/.pes/bridge/worker/worker.mjs --remove a2   # 계정 떼기(번호 또는
 
 **스스로 업데이트** — 브리지는 켤 때와 30분마다 이 저장소 `main` 의 최신 커밋을 확인하고, 깔린 것과 다르면 쉬는 중(라운드 · 채팅 · 다듬기가 없을 때)에 받아 `~/.pes/bridge` 에 덮어쓴 뒤 스스로 다시 켜집니다. 받은 판은 덮어쓰기 전에 한 번 띄워 보고(`--version`), 뜨지 않으면 예전 판으로 계속합니다. 깔린 커밋은 `~/.pes/bridge/.rev` 에 적고, PES 「PES 브리지 컴퓨터」의 판에 앞 7자가 붙습니다(예: `2026.11.26-update+c00af43`). 끄려면 환경변수 `PES_BRIDGE_NO_UPDATE=1`. 설치 스크립트가 하는 일(자동 실행 등록 · Node.js 같은 실행 환경)이 바뀐 판은 스스로 못 바꾸니 설치 명령을 다시 실행해 주세요. 이 기능이 없는 예전 판(2026.11.26-device 까지)은 설치 명령을 한 번 다시 실행해야 그 뒤부터 스스로 업데이트합니다.
 
+**Claude Code · Codex 새 버전** — 브리지는 하루에 한 번 두 프로그램의 새 버전을 확인하고, 붙은 모든 계정에 일이 없을 때 하나씩 올립니다. 올리는 동안 들어온 일은 끝난 뒤에 시작합니다. 설치한 방법에 맞는 공식 명령만 쓰고, 관리자 권한은 쓰지 않습니다.
+
+| 설치한 방법 | 브리지가 하는 일 |
+| --- | --- |
+| 공식 설치기 | `claude update` · `codex update` |
+| npm | `npm install -g @anthropic-ai/claude-code@latest` · `npm install -g @openai/codex@latest`(깔려 있는 폴더에) |
+| Homebrew · WinGet · 그 밖 · 관리자 권한이 필요한 폴더 | 올리지 않습니다. 새 버전이 있다고 PES 에 알리기만 하니 직접 올려 주세요(예: `brew upgrade --cask codex`) |
+
+올린 뒤에는 실행되는지, 브리지가 쓰는 기능과 로그인이 그대로인지 확인하고, 아니면 쓰던 버전으로 되돌립니다. 올리지 못하면 쓰던 버전으로 계속 일하고 같은 버전은 하루 뒤에 다시 해 봅니다(되돌린 버전은 다시 올리지 않습니다). 끄려면 환경변수 `PES_BRIDGE_NO_AI_UPDATE=1`. `PES_BRIDGE_NO_UPDATE=1` 로 브리지 업데이트를 끈 컴퓨터와, Claude Code 설정에서 업데이트를 꺼 둔 컴퓨터의 Claude Code 도 올리지 않습니다. 확인한 버전은 `~/.config/pes-bridge/cli.json` 에 적어 둡니다.
+
 로그에 「PES 알림에 붙었어요」가 보이면 연결된 것입니다. 「키가 없어요: …」가 보이면 그 키를 넣어 주세요. 지우기는 worker 와 자동 실행만 지웁니다(조사 도구 · API 키 · Node.js · Claude Code 는 그대로, 연결 토큰까지 지우려면 `PES_BRIDGE_PURGE=1`).
 
 ## 모델 바꾸기
@@ -143,6 +153,8 @@ node ~/.pes/bridge/worker/worker.mjs --remove a2   # 계정 떼기(번호 또는
 install.sh · install.ps1        원클릭 설치(macOS · Windows)
 uninstall.sh · uninstall.ps1    끄기 · 지우기
 worker/worker.mjs               worker 본체(Node, 의존성 없음)
+worker/cli.mjs                  Claude Code · Codex 새 버전 확인 · 올리기
+worker/test/                    시험(node --test worker/test/*.test.mjs) — 브리지는 쓰지 않는다
 worker/bootstrap.sh             macOS 실행 환경 준비(Node · Python · Claude Code)
 worker/tools.sh · tools.ps1     조사 도구 설치 · 키 등록 · 상태
 pes-scripts/                    clazic/pes 의 scripts/ 를 그대로 옮긴 것(Windows 기본 도구 설치에 bootstrap.ps1 을 쓴다)
