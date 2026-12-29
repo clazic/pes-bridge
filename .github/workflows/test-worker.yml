@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 26 }
-      - run: node --test worker/test/${{ matrix.suite }}.test.mjs
+      - run: node --test --test-timeout=60000 worker/test/${{ matrix.suite }}.test.mjs
   real:
     strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest], what: ['run', 'up claude npm', 'up claude native', 'up codex npm', 'up codex native'] } }
     runs-on: ${{ matrix.os }}

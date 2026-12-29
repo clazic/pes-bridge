@@ -13,7 +13,7 @@ async function start(t, setup, o = {}) {
   const made = setup(home)
   const b = bridge(home, pes, { win: W, ...o, ...(src ? { src } : {}) })
   if (o.plan) b.plan(o.plan)
-  t.after(() => { b.stop(); pes.close(); if (process.env.PES_TEST_LOG) console.log(b.out) })
+  t.after(() => { b.stop(); pes.close(); if (process.env.PES_TEST_LOG || !t.passed) console.log(`── ${t.name}\n${b.out}\n버전 ${JSON.stringify(pes.models.map((x) => x?.cli))}\n부른 것 ${JSON.stringify(calls(b.log).filter((c) => c.kind === 'npm'))}`) })
   return { home, pes, b, made }
 }
 

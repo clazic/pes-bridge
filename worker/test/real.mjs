@@ -12,6 +12,7 @@ import { bridge, PKG, tempHome, until } from './kit.mjs'
 
 if (process.env.GITHUB_ACTIONS !== 'true') { console.error('GitHub Actions 에서만 돌린다 — 이 컴퓨터의 설치를 바꾸지 않게'); process.exit(2) }
 const W = process.platform === 'win32', [mode, kind, how] = process.argv.slice(2)
+delete process.env.PSModulePath // 러너의 PowerShell 7 값을 물려받으면 Windows PowerShell 5.1 이 제 모듈(Get-FileHash)을 못 찾는다 — 사용자 컴퓨터의 새 창과 같게
 const findNpm = () => (W ? join(dirname(process.execPath), 'npm.cmd') : join(dirname(process.execPath), 'npm'))
 const sh = (bin, args, env = {}) => { const [f, a, x] = cmdLine(bin, args); console.log('$', bin, args.join(' ')); return execFileSync(f, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 << 20, env: { ...process.env, ...env }, ...x }) }
 const npmPut = (prefix, spec) => { mkdirSync(prefix, { recursive: true }); console.log(sh(findNpm(), ['install', '-g', spec, '--prefix', prefix, '--no-fund', '--no-audit'])) }

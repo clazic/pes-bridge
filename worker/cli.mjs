@@ -10,7 +10,7 @@
 //   · 올린 뒤 --version · 브리지가 쓰는 인자 · 로그인이 그대로인지 본다. 아니면 쓰던 버전으로 되돌린다. 로그인 파일은 열지 않는다(AI 의 상태 명령만 부른다).
 // 언제 올릴지(일이 없을 때)는 worker.mjs 가 정한다.
 import { spawn, execFile } from 'node:child_process'
-import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 const DAY = 24 * 3_600_000
@@ -202,6 +202,15 @@ export function createCli(o) {
     }
     return miss
   }
+  /** 쓰던 버전으로 되돌린다 — 명령의 결과 {code, out, err} */
+  async function putBack(e, bin, h, was) {
+    const link = join(o.home, '.local', 'bin', 'claude')
+    if (e === 'claude-code' && h.how === 'native' && !win && existsSync(h.real)) { // 앞 버전의 파일이 남아 있다 — 공식 문서대로 실행 링크를 그 파일로 돌린다(claude install <버전> 은 링크를 바꾸지 않을 때가 있다)
+      try { const t = `${link}.pes`; rmSync(t, { force: true }); symlinkSync(h.real, t); renameSync(t, link); return { code: 0, out: '', err: '' } } catch (x) { return { code: 1, out: '', err: String(x?.message ?? x) } }
+    }
+    const c = await command(e, bin, h, was)
+    return c ? run(c[0], c[1], 10 * 60_000, c[2]) : { code: 1, out: '', err: '되돌리는 명령을 쓸 수 없어요' }
+  }
   /** Windows 의 claude update 는 쓰던 claude.exe 를 claude.exe.old.<때> 로 옮겨 두고 새것을 놓는다 — 놓지 못해 없어졌으면 공식 안내대로 이름을 되돌린다 */
   function restoreExe(bin) {
     if (existsSync(bin)) return
@@ -236,9 +245,7 @@ export function createCli(o) {
     }
     keep(e, { tried: { to, at: now(), bad: true } })
     o.log(`${KO[e]} 새 버전(${is || to})을 쓸 수 없어요 — ${bad}. 쓰던 버전(${was})으로 되돌려요`)
-    const back = await command(e, bin, h, was)
-    if (back) await run(back[0], back[1], 10 * 60_000, back[2])
-    const end = await version(bin), left = end === was ? await check(end) : `지금 버전 ${end || '없음'}`
+    const back = await putBack(e, bin, h, was), end = await version(bin), left = end === was ? await check(end) : `지금 버전 ${end || '없음'}${tail(back) ? ` · ${tail(back)}` : ''}`
     o.log(left ? `${KO[e]} 를 되돌리지 못했어요 — ${left}. 직접 다시 설치해 주세요` : `${KO[e]} 를 쓰던 버전(${was})으로 되돌렸어요 — 이 새 버전은 다시 올리지 않아요`)
     return true
   }

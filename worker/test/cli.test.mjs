@@ -118,13 +118,14 @@ for (const [name, o, plan] of [['실행되지 않는 새 버전(npm)', NPMISH, {
     r.net = { ...LATEST, [`${NATIVE}latest`]: '2.1.359', [`${NPM}@anthropic-ai/claude-code/latest`]: { version: '2.1.359' } }; r.t += DAY; assert.equal((await r.look()).state, 'wait') // 다음 버전은 한다
   })
 test('원래 없던 인자 · 원래 로그아웃이면 되돌리지 않는다', async () => { const r = rig({ ...NPMISH, extra: { noFlag: '--restricted', login: false }, net: LATEST, plan: { to: '2.1.358', noFlag: '--restricted', login: false } }); await r.look(); await r.cli.upgrade(r.e); assert.equal((await r.look()).state, 'ok') })
-test('Windows: 터미널에서 쓰는 중이면 건드리지 않고 한 시간 뒤에 다시 본다', async () => {
+test('Windows: 터미널에서 쓰는 중이면 건드리지 않고 한 시간 뒤에 다시 본다', async (t) => {
   const r = rig({ kind: 'codex', how: 'npm-win', win: true, ver: '0.172.0', net: LATEST, plan: { to: '0.180.0' } })
   const using = join(r.it.prefix, 'node_modules', '@openai', 'codex', 'vendor', 'codex.exe')
   process.env.PES_SIM_PS = `echo '${using}'`
   if (W) { // 진짜로 그 자리의 codex.exe 를 띄워 둔다
     script(using, 'codex', 'none'); writeFileSync(using + '.args', `${process.execPath}\n-e "setInterval(() => {}, 1000)"\n`)
-    const c = spawn(using, [], { stdio: 'ignore' }); r.kill = () => new Promise((ok) => { c.on('close', ok); execFileSync('taskkill', ['/pid', String(c.pid), '/T', '/F']) }); await new Promise((ok) => setTimeout(ok, 1000))
+    const c = spawn(using, [], { stdio: 'ignore' }), over = new Promise((ok) => c.on('close', ok)); r.kill = () => { try { execFileSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore' }) } catch {} return over }; t.after(r.kill)
+    await new Promise((ok) => setTimeout(ok, 1000))
   }
   await r.look(); assert.equal(await r.cli.upgrade(r.e), false); assert.equal(r.did('npm', 'install').length, 0); assert.equal(r.cli.next(), null)
   await r.kill?.()
