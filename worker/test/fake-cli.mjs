@@ -30,7 +30,7 @@ if (process.argv[1].endsWith('fake-cli.mjs')) {
   if (kind === 'npm') {
     if (a[0] === '--version') { out(process.env.PES_FAKE_NPM ?? '11.20.0'); process.exit(0) }
     const p = plan(), rc = JSON.parse(process.env.PES_FAKE_NPMRC || '{}'), win = file === 'win'
-    if (a[0] === 'config') { out(a.slice(2).filter((k) => !k.startsWith('-')).map((k) => `${k}=${rc[k] ?? { 'ignore-scripts': false, omit: '', optional: null }[k] ?? ''}`).join('\n')); process.exit(0) }
+    if (a[0] === 'config') { out(a.slice(2).filter((k) => !k.startsWith('-')).map((k) => `${k}=${rc[k] ?? { 'ignore-scripts': false, omit: '', optional: null, prefix: process.env.PES_FAKE_PREFIX }[k] ?? ''}`).join('\n')); process.exit(0) }
     const spec = a.find((x) => /^@.+@.+$/.test(x) && !x.startsWith('--')), i = spec.lastIndexOf('@'), pkg = spec.slice(0, i), want = spec.slice(i + 1), k = Object.keys(PKG).find((x) => PKG[x] === pkg)
     if (a[0] === 'view') { const v = rc[`view ${pkg}`] ?? { claude: '2.1.358', codex: '0.180.0' }[k]; if (!v) die('npm error code E404'); out(v); process.exit(0) }
     const prefix = a[a.indexOf('--prefix') + 1], dir = join(prefix, ...(win ? [] : ['lib']), 'node_modules', ...pkg.split('/')), had = existsSync(dir), back = /^\d/.test(want) && want !== p.to && had

@@ -363,7 +363,9 @@ async function canRestrict(bin) {
 
 // ── Claude Code · Codex 의 새 버전 ── 하루에 한 번 확인하고, 이 브리지의 모든 계정에 일이 없을 때 하나씩 올린다(cli.mjs). 버전은 모델 목록과 함께 PES 에 알린다.
 // 끄기: PES_BRIDGE_NO_AI_UPDATE=1. 브리지 스스로 업데이트를 끈 곳(PES_BRIDGE_NO_UPDATE=1) · 개발 폴더 · 시험 모드(PES_BRIDGE_TEST)에서도 올리지 않는다(버전은 알린다)
-const CLI_KO = { ok: () => '', wait: (x) => `(새 버전 ${x.latest} — 일이 없을 때 올려요)`, failed: (x) => `(새 버전${x.latest ? ` ${x.latest}` : ''}으로 올리지 못했어요)`, manual: (x) => `(새 버전 ${x.latest} — 직접 올려 주세요)` }
+const CLI_GUIDE = { cmd: '직접 올려 주세요', rt: '직접 올려 주세요. PES 브리지가 ~/.pes/runtime 에 깐 것이에요', perm: '관리자 권한이 필요한 자리에 깔려 있어 브리지가 올리지 못해요', bad: '브리지와 맞지 않아 쓰던 버전을 계속 써요. 직접 올리지 마세요', off: '업데이트를 꺼 두어 올리지 않아요', other: '처음 설치한 방법으로 올려 주세요' }
+/** 로그에 적을 안내 — PES 화면이 guide 로 고르는 글과 같은 뜻 */
+const cliKo = (x) => (x.guide === 'reinstall' ? '(실행되지 않아요 — 처음 설치한 방법으로 다시 설치해 주세요)' : x.state === 'wait' ? `(새 버전 ${x.latest} — 일이 없을 때 올려요)` : x.guide ? `(새 버전 ${x.latest}${x.state === 'failed' && x.guide !== 'bad' ? '으로 올리지 못했어요' : ''} — ${CLI_GUIDE[x.guide]})` : '')
 // cli.mjs 가 없거나 깨졌어도 브리지는 켜지고 AI 올리기 · 버전 알리기만 꺼진다
 let cli = { info: async () => ({}), next: () => null, upgrade: async () => false, recover: async () => false, pending: () => false, stuck: () => false }
 try {
@@ -376,7 +378,7 @@ try {
 let cliBusy = null, cliWork = false, cliVers = '' // cliBusy: AI 의 자리를 바꾸는 중(끝나면 풀린다) — 그동안 AI 를 새로 띄우지 않는다 · cliWork: 새 버전을 받고 확인하는 때까지 넣어 올리는 중
 /** 앞서 기억한 「이 AI 가 할 수 있는 것」을 잊는다 — 버전이 바뀌면 다시 본다 */
 const forget = () => { restrictOk = false; restrictWarned = false; profileOk = null; effortOk = null; catalog = null }
-/** 이 컴퓨터의 AI 버전 {AI: {ver, latest, state, how}}. 사용자가 직접 올려 버전이 바뀌었을 때도 기억을 버린다 */
+/** 이 컴퓨터의 AI 버전 {AI: {ver, latest, state, how, guide}}. 사용자가 직접 올려 버전이 바뀌었을 때도 기억을 버린다 */
 async function cliInfo() {
   if (cliBusy) await cliBusy
   const v = await cli.info(), s = JSON.stringify(Object.entries(v).map(([e, x]) => [e, x.ver]))
@@ -781,7 +783,7 @@ class Account {
       if (!some) this.log('모델 목록이 비어 있어 올리지 못했어요 — 이 컴퓨터의 AI 가 실행되는지, 로그인돼 있는지 봐 주세요(node worker.mjs --check)')
       if (!some && !Object.keys(v).length) return
       const r = await fetch(`${BASE}/mcp/models`, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(some ? { ...c, cli: v } : { list: {}, def: {}, cli: v }) })
-      if (!quiet) this.log(`AI 버전: ${Object.entries(v).map(([e, x]) => `${ENGINE_KO[e]} ${x.ver || '모름'}${CLI_KO[x.state](x)}`).join(' · ') || '없음'}`)
+      if (!quiet) this.log(`AI 버전: ${Object.entries(v).map(([e, x]) => `${ENGINE_KO[e]} ${x.ver || '모름'}${cliKo(x)}`).join(' · ') || '없음'}`)
       if (some && (!quiet || !r.ok)) this.log(r.ok ? `모델 목록을 올렸어요 — ${Object.entries(c.list).map(([e, l]) => `${ENGINE_KO[e]} ${l.length}개`).join(' · ')} · 붙은 AI: ${Object.keys(c.ready).filter((e) => c.ready[e]).map((e) => ENGINE_KO[e]).join(' · ') || '없음'}` : `모델 목록을 올리지 못했어요(${r.status})`)
     } catch (e) { this.log('모델 목록 오류', e?.message ?? e) }
   }

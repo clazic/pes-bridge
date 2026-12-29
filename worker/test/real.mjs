@@ -31,7 +31,7 @@ if (mode === 'run') {
       const m = await until(() => pes.models[0], 90_000, '모델 목록'), e = await until(() => pes.beats.find((x) => x.phase === 'error' || x.phase === 'done'), 150_000, '일의 끝')
       console.log(`== ${engine}: 끝 ${JSON.stringify(e)}\n   cli ${JSON.stringify(m.cli)}\n   모델 ${JSON.stringify(Object.fromEntries(Object.entries(m.list).map(([k, l]) => [k, l.map((x) => x.id)])))}\n   ready ${JSON.stringify(m.ready)}`)
       if (engine === 'codex') { assert.ok(m.list.codex?.length > 0, 'codex debug models 로 목록을 읽는다'); assert.equal(m.ready.codex, false, '로그인하지 않은 Codex') }
-      for (const k of ['claude-code', 'codex']) { assert.match(m.cli[k].ver, /^\d+\.\d+\.\d+/); assert.equal(m.cli[k].how, 'npm'); assert.equal(m.cli[k].state, 'ok') }
+      for (const k of ['claude-code', 'codex']) { assert.match(m.cli[k].ver, /^\d+\.\d+\.\d+/); assert.equal(m.cli[k].how, 'npm'); assert.equal(m.cli[k].state, 'ok'); assert.equal(m.cli[k].guide, '') }
       assert.equal(e.phase, 'error'); assert.match(e.error, /401|unauthorized|not logged in|log ?in|authenticat/i, '로그인 오류여야 한다(설정 · 인자 오류가 아니라)')
     } catch (x) { bad.push(`${engine}: ${x.message}`) } finally { console.log(b.out); b.stop(); pes.close(); await new Promise((r) => setTimeout(r, 1500)) }
   }
@@ -80,7 +80,7 @@ if (mode === 'up') {
   // 되돌리기 — 다시 앞 버전에서 시작해, 새 버전을 못 쓰는 것으로 만든다
   put(); c = make(); assert.equal((await look(c)).ver, prev)
   spoil = true; await c.upgrade(e); spoil = false
-  v = await look(c); assert.equal(v.ver, prev, '앞 버전으로 돈다'); assert.equal(v.state, 'failed'); assert.equal(v.how, 'other', '못 쓰는 버전을 받으라고 안내하지 않는다')
+  v = await look(c); assert.equal(v.ver, prev, '앞 버전으로 돈다'); assert.equal(v.state, 'failed'); assert.equal(v.how, how); assert.equal(v.guide, 'bad', '못 쓰는 버전을 받으라고 안내하지 않는다')
   assert.ok(logs.some((l) => l.includes('인자가 없어졌어요'))); if (how === 'native') assert.ok(logs.some((l) => /되돌렸어요/.test(l)))
   assert.equal(version(), prev); assert.equal(existsSync(keepDir), false); console.log(`되돌리기 통과: ${latest} → ${v.ver}`); process.exit(0)
 }

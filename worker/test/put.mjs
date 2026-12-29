@@ -42,7 +42,7 @@ export function npmPut(prefix, win, kind, info) {
 /** 설치 꼴 만들기 → {bin, info(설치 정보 파일)} */
 export function put(home, kind, how, version, extra = {}) {
   const info = { version, ...extra }
-  if (how === 'npm' || how === 'npm-win') { const prefix = how === 'npm' ? join(home, '.pes', 'runtime') : join(home, 'AppData', 'Roaming', 'npm'); return { ...npmPut(prefix, how === 'npm-win', kind, info), prefix } }
+  if (how.startsWith('npm')) { const prefix = how === 'npm' ? join(home, '.pes', 'runtime') : how === 'npm-user' ? join(home, 'npm-global') : join(home, 'AppData', 'Roaming', 'npm'); return { ...npmPut(prefix, how === 'npm-win', kind, info), prefix } }
   if (how === 'brew') { // Caskroom 의 실행 파일로 가는 링크
     const real = join(home, 'brew', 'Caskroom', kind === 'claude' ? 'claude-code' : 'codex', version, kind), pj = real + '.json'
     script(real, kind, pj); writeFileSync(pj, JSON.stringify(info)); const bin = join(home, '.local', 'bin', kind); mkdirSync(dirname(bin), { recursive: true }); symlinkSync(real, bin)

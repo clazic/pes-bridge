@@ -8,11 +8,10 @@ import { fakePes } from './fake-pes.mjs'
 
 // 진짜 Windows 에서는 Windows 갈래를 흉내 없이, 양쪽에 다 있는 규칙은 Windows 설치 꼴로 돌린다
 const W = REAL_WIN, [CL, CX] = W ? ['native-win', 'npm-win'] : ['native', 'npm']
-const src = process.env.PES_TEST_SRC // 고치기 전 판의 worker 폴더를 주면 그것으로 돌린다(재현용)
 async function start(t, setup, o = {}) {
   const home = tempHome(), pes = await fakePes(o.pes)
   const made = setup(home)
-  const b = bridge(home, pes, { win: W, ...o, ...(src ? { src } : {}) })
+  const b = bridge(home, pes, { win: W, ...o })
   if (o.plan) b.plan(o.plan)
   t.after(() => { b.stop(); pes.close(); if (process.env.PES_TEST_LOG || !t.passed) console.log(`── ${t.name}\n${b.out}\n버전 ${JSON.stringify(pes.models.map((x) => x?.cli))}\n부른 것 ${JSON.stringify(calls(b.log).filter((c) => c.kind === 'npm'))}`) })
   return { home, pes, b, made }
@@ -37,7 +36,6 @@ test('macOS: 모델 목록을 올린다', { skip: W }, async (t) => {
   const m = await until(() => pes.models[0], 8000, '모델 목록')
   assert.deepEqual(Object.keys(m.list).sort(), ['claude-code', 'codex', 'opencode'])
 })
-if (!src) {
 const C = 'https://downloads.claude.ai/claude-code-releases/latest', X = 'https://registry.npmjs.org/@openai/codex/latest'
 // 올릴 것: macOS 는 공식 설치 Claude Code, Windows 는 npm Claude Code
 const CK = 'claude-code', old = (h) => { put(h, 'claude', W ? 'npm-win' : 'native', '2.1.300'); put(h, 'codex', CX, '0.180.0') }
@@ -57,9 +55,10 @@ for (const win of W ? [true] : [true, false])
     await until(() => /응답이 없어 멈췄어요 — 끝내요/.test(b.out), 20_000, '멈춤'); await until(() => !(win ? p.pids : p.pids.slice(0, 1)).some(alive), 10_000, '꺼짐')
   })
 test('버전을 모델 목록과 함께 알리고, Codex 의 persistent 는 목록에서 뺀다', async (t) => {
-  const { pes } = await start(t, old, { net: NET, env: { PES_BRIDGE_NO_AI_UPDATE: '1' } })
+  const { pes, b } = await start(t, old, { net: NET, env: { PES_BRIDGE_NO_AI_UPDATE: '1' } })
   const m = await until(() => pes.models[0], 8000, '모델 목록')
-  assert.deepEqual(m.cli, { 'claude-code': { ver: '2.1.300', latest: '2.1.358', state: 'manual', how: W ? 'npm' : 'native' }, codex: { ver: '0.180.0', latest: '0.180.0', state: 'ok', how: 'npm' } })
+  assert.deepEqual(m.cli, { 'claude-code': { ver: '2.1.300', latest: '2.1.358', state: 'manual', how: W ? 'npm' : 'native', guide: 'off' }, codex: { ver: '0.180.0', latest: '0.180.0', state: 'ok', how: 'npm', guide: '' } })
+  await until(() => /새 버전 2\.1\.358 — 업데이트를 꺼 두어 올리지 않아요/.test(b.out), 5000, '로그의 안내')
   assert.deepEqual(m.list.codex[0].efforts, ['low', 'ultra'])
 })
 test('모델 목록이 비어도 버전은 알리고 로그를 남긴다', async (t) => {
@@ -150,5 +149,4 @@ test('로그아웃된 Codex 는 붙은 AI 로 알리지 않는다', async (t) =>
   const { pes } = await start(t, (h) => { put(h, 'claude', CL, '2.1.358'); put(h, 'codex', CX, '0.180.0', { login: false }) }, { net: NET })
   const m = await until(() => pes.models[0], 8000, '모델 목록'); assert.equal(m.ready.codex, false); assert.equal(m.ready[CK], true)
 })
-}
 })

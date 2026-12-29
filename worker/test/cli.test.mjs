@@ -22,7 +22,7 @@ function rig({ kind = 'claude', how = 'native', ver = '2.1.300', extra, win = fa
   const r = { home, e, it, logs: [], asked: [], t: Date.now(), net: { ...net }, bin: it.bin }
   r.plan = (v) => writeFileSync(planFile, JSON.stringify(v)); r.plan(plan); r.rc = (v) => { process.env.PES_FAKE_NPMRC = JSON.stringify(v) }
   // 함께 도는 시험이 없으니(한 파일 안은 차례로 돈다) 환경 변수로 준다
-  r.env = { PES_FAKE_LOG: log, PES_FAKE_PLAN: planFile, PES_FAKE_NPM: '11.20.0', PES_FAKE_NPMRC: JSON.stringify(rc), PES_SIM_PS: ':', PES_SIM_REG: '', ...(W ? {} : { comspec: 'cmd.exe' }), DISABLE_AUTOUPDATER: '', DISABLE_UPDATES: '', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '', CLAUDE_CONFIG_DIR: '', CODEX_HOME: '', ...env }
+  r.env = { PES_FAKE_LOG: log, PES_FAKE_PLAN: planFile, PES_FAKE_NPM: '11.20.0', PES_FAKE_NPMRC: JSON.stringify(rc), PES_FAKE_PREFIX: it.prefix ?? '', PES_SIM_PS: ':', PES_SIM_REG: '', ...(W ? {} : { comspec: 'cmd.exe' }), DISABLE_AUTOUPDATER: '', DISABLE_UPDATES: '', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '', CLAUDE_CONFIG_DIR: '', CODEX_HOME: '', ...env }
   Object.assign(process.env, r.env)
   r.o = { home, e, bin: r.bin, npm, win, net: r.net }
   r.make = () => createCli({ ...options({ ...r.o, net: r.net, log: (s) => r.logs.push(s), asked: r.asked }), now: () => r.t, ...more })
@@ -79,9 +79,9 @@ for (const [name, o, to, cmd] of [
 ])
   test(`올리기: ${name}`, here(o.win), async () => {
     const r = rig({ ...o, net: LATEST, plan: { to } }), was = o.ver ?? '2.1.300', how = (o.how ?? 'native').replace('-win', '')
-    assert.deepEqual(await r.look(), { ver: was, latest: to, state: 'wait', how }); assert.equal(r.cli.next(), r.e)
+    assert.deepEqual(await r.look(), { ver: was, latest: to, state: 'wait', how, guide: '' }); assert.equal(r.cli.next(), r.e)
     assert.equal(await r.cli.upgrade(r.e), true)
-    assert.deepEqual(await r.look(), { ver: to, latest: to, state: 'ok', how }); assert.equal(r.cli.next(), null)
+    assert.deepEqual(await r.look(), { ver: to, latest: to, state: 'ok', how, guide: '' }); assert.equal(r.cli.next(), null)
     const c = r.did(cmd[0], cmd[1][0]); assert.equal(c.length, 1); assert.deepEqual(c[0].a.slice(0, cmd[1].length), cmd[1])
     if (cmd[0] === 'npm') assert.match(c[0].a[c[0].a.indexOf('--prefix') + 1], /node_modules[\\/]\.pes-(claude|codex)[\\/]new$/) // 쓰던 자리에 바로 깔지 않는다
     assert.equal(r.runs(), to); assert.deepEqual(r.left(), [])
@@ -101,11 +101,11 @@ test('쓰기 권한이 없는 npm 폴더는 manual — 관리자 권한을 쓰�
   assert.equal((await r.look()).state, 'manual')
 })
 test('npm 12.1 부터는 Claude Code 의 설치 스크립트만 허용한다', async () => { const r = rig({ ...NPMISH, net: LATEST, plan: { to: '2.1.358' }, env: { PES_FAKE_NPM: '12.1.0' } }); await r.look(); await r.cli.upgrade(r.e); assert.ok(r.did('npm', 'install')[0].a.includes('--allow-scripts=@anthropic-ai/claude-code')) })
-test('stable 채널을 고른 사용자는 stable 버전을 따른다', async () => { const r = rig({ ...NATIVEISH, ver: '2.1.352', net: LATEST }); r.put('.claude/settings.json', { autoUpdatesChannel: 'stable' }); assert.deepEqual(await r.look(), { ver: '2.1.352', latest: '2.1.352', state: 'ok', how: 'native' }) })
+test('stable 채널을 고른 사용자는 stable 버전을 따른다', async () => { const r = rig({ ...NATIVEISH, ver: '2.1.352', net: LATEST }); r.put('.claude/settings.json', { autoUpdatesChannel: 'stable' }); assert.deepEqual(await r.look(), { ver: '2.1.352', latest: '2.1.352', state: 'ok', how: 'native', guide: '' }) })
 
 test('최신을 확인하지 못하면 ok · 빈 글 — 하루 뒤에만 다시 묻고, 다시 켜져도 그렇다', async () => {
   const r = rig({ ...NATIVEISH, net: {} })
-  assert.deepEqual(await r.look(), { ver: '2.1.300', latest: '', state: 'ok', how: 'native' }); assert.equal(r.asked.length, 1)
+  assert.deepEqual(await r.look(), { ver: '2.1.300', latest: '', state: 'ok', how: 'native', guide: '' }); assert.equal(r.asked.length, 1)
   r.net = LATEST; r.t += 2 * 3_600_000; r.cli = r.make(); assert.equal((await r.look()).latest, ''); assert.equal(r.asked.length, 1)
   r.t += DAY; r.cli = r.make(); assert.equal((await r.look()).state, 'wait'); assert.equal(r.asked.length, 2)
 })
@@ -113,7 +113,7 @@ test('웹 화면 같은 엉뚱한 답은 버전으로 읽지 않는다', async (
 test('올리다 실패 → 쓰던 버전 그대로 failed, 같은 버전은 하루 뒤에만 다시', async () => {
   const r = rig({ kind: 'codex', how: 'npm-win', win: true, ver: '0.172.0', net: LATEST, plan: { to: '0.180.0', fail: 'npm error code EBUSY' } })
   await r.look(); await r.cli.upgrade(r.e)
-  assert.deepEqual(await r.look(), { ver: '0.172.0', latest: '0.180.0', state: 'failed', how: 'npm' }); assert.equal(r.cli.next(), null); assert.ok(r.logs.some((l) => /EBUSY/.test(l)))
+  assert.deepEqual(await r.look(), { ver: '0.172.0', latest: '0.180.0', state: 'failed', how: 'npm', guide: 'cmd' }); assert.equal(r.cli.next(), null); assert.ok(r.logs.some((l) => /EBUSY/.test(l)))
   r.cli = r.make(); assert.equal((await r.look()).state, 'failed')
   r.t += DAY + 1; r.plan({ to: '0.180.0' }); assert.equal((await r.look()).state, 'wait'); await r.cli.upgrade(r.e); assert.equal((await r.look()).state, 'ok')
 })
@@ -209,35 +209,48 @@ test('Windows 정책 레지스트리를 진짜로 읽는다', { skip: !W && 'Win
 test('채널: 회사 설정이 내 설정보다 앞선다', async () => { const r = rig({ ...NATIVEISH, net: LATEST }); r.put('.claude/settings.json', { autoUpdatesChannel: 'latest' }); r.put('sys/claude/managed-settings.json', { autoUpdatesChannel: 'stable' }); assert.equal((await r.look()).latest, '2.1.352') })
 for (const f of ['.codex/config.toml', 'sys/codex/requirements.toml', 'sys/codex/managed_config.toml']) test(`Codex 업데이트를 회사가 맡는다: ${f} → manual`, async () => { const r = rig({ ...CODEX, ...NPMISH, net: LATEST }); r.put(f, 'model = "x"\ncheck_for_update_on_startup = false\n'); assert.equal((await r.look()).state, 'manual') })
 
-// ── 화면이 안내하는 명령 ── PES 는 manual · failed 에서 how 에 맞는 명령을 그대로 복사하게 한다. 그대로 돌리면 망가지는 컴퓨터는 other
-const HOW = async (r, state, how) => { const v = await r.look(); assert.deepEqual([v.state, v.how], [state, how], r.logs.join('\n')) }
-const NAT = NATIVEISH, MAX = (r) => r.put('sys/claude/managed-settings.json', { requiredMaximumVersion: '2.1.340' })
-for (const [name, how, o, f] of [
-  ['설치 스크립트를 끈 npm 의 Claude Code', 'other', { ...NPMISH, rc: { 'ignore-scripts': true } }],
-  ['선택 의존성을 받지 않는 npm 의 Claude Code', 'other', { ...NPMISH, rc: { omit: 'optional' } }],
-  ['선택 의존성을 받지 않는 npm 의 Codex', 'other', { ...CODEX, ...NPMISH, rc: { optional: false } }],
-  ['npm 12.0 의 Claude Code', 'other', { ...NPMISH, env: { PES_FAKE_NPM: '12.0.1' } }],
-  ['npm 12.1 의 Claude Code(업데이트 끔)', 'other', { ...NPMISH, off: true, env: { PES_FAKE_NPM: '12.1.0' } }],
-  ['npm 12.1 의 Codex(업데이트 끔)', 'npm', { ...CODEX, ...NPMISH, off: true, env: { PES_FAKE_NPM: '12.1.0' } }],
-  ['설치 스크립트를 끈 npm 의 Codex(업데이트 끔)', 'npm', { ...CODEX, ...NPMISH, off: true, rc: { 'ignore-scripts': true } }],
-  ['보통 npm 의 Claude Code(업데이트 끔)', 'npm', { ...NPMISH, off: true }],
-  ['공식 설치(업데이트 끔)', 'native', { ...NAT, off: true }],
-  ['디스크가 모자란 npm', 'other', { ...NPMISH, free: () => 1 }], ['디스크가 모자란 공식 설치', 'other', { ...NAT, free: () => 1 }],
-  ['회사가 허용한 버전보다 높다(npm)', 'other', NPMISH, MAX], ['회사가 허용한 버전보다 높다(공식 설치)', 'other', NAT, MAX], ['회사가 허용한 버전보다 높다(Homebrew)', 'other', { mac: true, how: 'brew' }, MAX],
-  ['관리 설정을 읽지 못함', 'other', NAT, (r) => r.put('sys/claude/managed-settings.json', '{깨짐')],
-  ['Homebrew 의 claude-code', 'brew', { mac: true, how: 'brew' }], ['Homebrew 의 codex', 'brew', { ...CODEX, mac: true, how: 'brew' }],
-  ['update 가 없는 옛 Codex', 'other', { mac: true, kind: 'codex', ver: '0.100.0', extra: { noUpdate: true } }],
-]) test(`화면의 명령: ${name} → ${how}`, here(!o.mac), async () => { const r = rig({ ...o, net: LATEST }); f?.(r); await HOW(r, 'manual', how) })
-test('화면의 명령: 깔아 보니 쓸 수 없던 새 버전이면 other, 받지 못한 것뿐이면 그대로', async () => {
-  for (const [plan, how] of [[{ broken: true }, 'other'], [{ noFlag: '--restricted' }, 'other'], [{ muteHelp: 9 }, 'other'], [{ fail: 'npm error code ECONNRESET' }, 'npm']]) {
-    const r = rig({ ...NPMISH, net: LATEST, plan: { to: '2.1.358', ...plan } }); await r.up(); await SAFE(r); await HOW(r, 'failed', how)
-  }
+// ── 사람에게 할 안내(guide) ── 겹치면 reinstall · bad · off · perm · other · rt · cmd 순서로 앞의 것. how 는 늘 실제로 깔린 방법
+const HOW = async (r, state, how, guide) => { const v = await r.look(); assert.deepEqual([v.state, v.how, v.guide], [state, how, guide], r.logs.join('\n')) }
+const USER = W ? NPMISH : { how: 'npm-user' }, NAT = NATIVEISH, NAT_X = { ...CODEX, win: W }, BREW = { mac: true, how: 'brew' }, OLD_X = { mac: true, kind: 'codex', ver: '0.100.0', extra: { noUpdate: true } }, NPM12 = { PES_FAKE_NPM: '12.1.0' }
+const MAX = (r) => r.put('sys/claude/managed-settings.json', { requiredMaximumVersion: '2.1.340' }), TORN = (r) => r.put('sys/claude/managed-settings.json', '{깨짐'), STABLE = (r) => { r.put('.claude/settings.json', { autoUpdatesChannel: 'stable' }); r.rc({ 'view @anthropic-ai/claude-code': '2.1.352' }) }
+/** 그 폴더에 쓰지 못하게 한다 */
+const LOCK = (...f) => (r, t) => { const d = join(...f.map((x) => (typeof x === 'function' ? x(r) : x))); if (W) { execFileSync('icacls', [d, '/deny', '*S-1-1-0:(WD,AD)']); t.after(() => execFileSync('icacls', [d, '/remove:d', '*S-1-1-0'])) } else { chmodSync(d, 0o555); t.after(() => chmodSync(d, 0o755)) } }
+const NPM_AT = (s) => LOCK((r) => r.it.prefix, ...(W ? [] : ['lib']), 'node_modules', s), VERS = LOCK((r) => r.home, '.local', 'share', 'claude'), CASK = LOCK((r) => r.home, 'brew', 'Caskroom', 'claude-code')
+const BAD = (r) => writeFileSync(join(r.home, 'cli.json'), JSON.stringify({ [r.e]: { tried: { to: '2.1.358', at: r.t, bad: true } } }))
+for (const [guide, name, how, o, f, state = o.plan ? 'failed' : 'manual'] of [ // plan 이 있으면 한 번 올려 보고 실패한 뒤를 본다
+  ['cmd', '공식 설치 Codex(update 가 실패한 뒤)', 'native', { ...NAT_X, plan: { fail: 'network' } }],
+  ['cmd', 'npm Claude Code(받기에 실패한 뒤)', 'npm', { ...USER, plan: { to: '2.1.358', fail: 'npm error code ECONNRESET' } }],
+  ['cmd', 'npm Codex — 설치 스크립트를 꺼 두었어도 된다', 'npm', { ...CODEX, ...USER, rc: { 'ignore-scripts': true }, plan: { to: '0.180.0', fail: 'npm error code ECONNRESET' } }],
+  ['cmd', 'npm 12 의 Codex', 'npm', { ...CODEX, ...USER, env: NPM12, plan: { to: '0.180.0', fail: 'npm error code ECONNRESET' } }],
+  ['cmd', 'Homebrew Claude Code', 'brew', BREW], ['cmd', 'Homebrew Codex', 'brew', { ...CODEX, ...BREW }],
+  ['rt', '~/.pes/runtime 의 Codex', 'npm', { ...CODEX, mac: true, how: 'npm', plan: { to: '0.180.0', fail: 'npm error code ECONNRESET' } }],
+  ['other', '~/.pes/runtime 의 Claude Code — npm 12', 'npm', { mac: true, how: 'npm', env: NPM12, plan: { to: '2.1.358', fail: 'x' } }],
+  ['other', '설치 스크립트를 끈 npm 의 Claude Code', 'npm', { ...USER, rc: { 'ignore-scripts': true } }], ['other', '선택 의존성을 받지 않는 npm 의 Claude Code', 'npm', { ...USER, rc: { omit: 'optional' } }], ['other', '선택 의존성을 받지 않는 npm 의 Codex', 'npm', { ...CODEX, ...USER, rc: { optional: false } }],
+  ['other', 'npm 12.0 의 Claude Code', 'npm', { ...USER, env: { PES_FAKE_NPM: '12.0.1' } }], ['other', 'npm 의 전역 폴더가 다른 곳', 'npm', { ...USER, rc: { prefix: join('/', 'x') }, plan: { to: '2.1.358', fail: 'x' } }],
+  ['other', 'stable 채널의 npm', 'npm', { ...USER, plan: { to: '2.1.352', fail: 'x' } }, STABLE],
+  ['other', '디스크가 모자란 npm', 'npm', { ...USER, free: () => 1 }], ['other', '디스크가 모자란 공식 설치', 'native', { ...NAT, free: () => 1 }], ['other', '관리 설정을 읽지 못함', 'native', NAT, TORN], ['other', 'update 가 없는 옛 Codex', 'native', OLD_X],
+  ['perm', '쓸 수 없는 npm 폴더(Claude Code)', 'npm', USER, NPM_AT('@anthropic-ai')], ['perm', '쓸 수 없는 npm 폴더(Codex)', 'npm', { ...CODEX, ...USER }, NPM_AT('@openai')], ['perm', '쓸 수 없는 공식 설치', 'native', { mac: true }, VERS], ['perm', '쓸 수 없는 Homebrew', 'brew', BREW, CASK],
+  ['off', '브리지의 AI 올리기를 끔', 'npm', { ...USER, off: true }], ['off', 'Claude Code 설정', 'native', NAT, (r) => r.put('.claude/settings.json', { env: { DISABLE_AUTOUPDATER: '1' } })], ['off', 'Codex 를 회사가 맡음', 'npm', { ...CODEX, ...USER }, (r) => r.put('.codex/config.toml', 'check_for_update_on_startup = false\n')],
+  ['off', '회사가 허용한 버전보다 높다(npm)', 'npm', USER, MAX], ['off', '회사가 허용한 버전보다 높다(공식 설치)', 'native', NAT, MAX], ['off', '회사가 허용한 버전보다 높다(Homebrew)', 'brew', BREW, MAX],
+  ['bad', '실행되지 않는 새 버전', 'npm', { ...USER, plan: { to: '2.1.358', broken: true } }], ['bad', '인자가 없어진 새 버전(공식 설치)', 'native', { mac: true, plan: { to: '2.1.358', noFlag: '--restricted' } }], ['bad', '확인하지 못한 새 버전', 'npm', { ...USER, plan: { to: '2.1.358', muteHelp: 9 } }],
+  // 겹침
+  ['bad', 'bad + off', 'npm', { ...USER, off: true }, BAD, 'failed'], ['off', 'off + perm + other', 'npm', { ...USER, off: true, rc: { 'ignore-scripts': true } }, NPM_AT('@anthropic-ai')], ['perm', 'perm + other', 'npm', { ...USER, rc: { 'ignore-scripts': true } }, NPM_AT('@anthropic-ai')],
+  ['perm', 'perm + rt', 'npm', { ...CODEX, mac: true, how: 'npm' }, NPM_AT('@openai')], ['other', 'other + rt', 'npm', { ...CODEX, mac: true, how: 'npm', rc: { omit: 'optional' } }],
+]) test(`안내 ${guide}: ${name}`, here(!o.mac), async (t) => {
+  const r = rig({ net: LATEST, ...o }); f?.(r, t); r.cli = r.make()
+  if (o.plan) await r.up()
+  await HOW(r, state, how, guide); assert.equal(r.runs(), o.ver ?? '2.1.300')
 })
-test('화면의 명령: 이름이 다른 Homebrew 설치는 other', { skip: W && 'macOS 갈래' }, async () => {
+test('안내 other: 알 수 없는 방법', async () => { const r = rig({ how: 'other', win: W, net: LATEST }); await HOW(r, 'manual', 'other', 'other') })
+test('안내 other: 이름이 다른 Homebrew 설치', { skip: W && 'macOS 갈래' }, async () => {
   const r = rig({ how: 'brew', net: { 'https://formulae.brew.sh/api/cask/my-claude.json': { version: '2.1.358' } } }), room = join(r.home, 'brew', 'Caskroom')
   renameSync(join(room, 'claude-code'), join(room, 'my-claude')); rmSync(r.bin); symlinkSync(join(room, 'my-claude', '2.1.300', 'claude'), r.bin)
-  script(join(room, 'my-claude', '2.1.300', 'claude'), 'claude', join(room, 'my-claude', '2.1.300', 'claude.json')); await HOW(r, 'manual', 'other')
+  script(join(room, 'my-claude', '2.1.300', 'claude'), 'claude', join(room, 'my-claude', '2.1.300', 'claude.json')); await HOW(r, 'manual', 'brew', 'other')
 })
+for (const [name, o] of [['npm', USER], ['공식 설치', NAT], ['끈 컴퓨터', { ...USER, off: true }]]) test(`안내 reinstall: 올린 적이 없어도 실행되지 않으면 ok 가 아니다 — ${name}`, async () => {
+  const r = rig({ ...o, net: LATEST, extra: { broken: true } }), v = await r.look(); assert.deepEqual([v.ver, v.state, v.guide], ['', 'failed', 'reinstall']); assert.equal(r.cli.next(), null)
+})
+test('안내 빈 글: 최신이거나 브리지가 올릴 것이면 할 일이 없다', async () => { await HOW(rig({ ...USER, net: LATEST }), 'wait', 'npm', ''); await HOW(rig({ ...USER, off: true, ver: '2.1.358', net: LATEST }), 'ok', 'npm', '') })
 
 // ── 도중에 꺼짐 ── 브리지를 따로 띄워 진짜로 죽인다
 const CRASH = fileURLToPath(new URL('./crash.mjs', import.meta.url))
@@ -271,13 +284,13 @@ test('제자리에 놓지 못하는 동안은 AI 를 띄우지 않고 failed 로
   mkdirSync(keep); renameSync(pkg, join(keep, 'old0')); await r.look() // 자리를 바꾸다 꺼진 모습
   writeFileSync(join(r.home, 'cli.json'), JSON.stringify({ 'claude-code': { latest: '2.1.358', at: r.t, doing: { dir: keep, was: '2.1.300', to: '2.1.358', how: 'npm', bin: r.bin, moves: [{ at: pkg, old: join(keep, 'old0'), neu: join(keep, 'new') }] } } }))
   chmodSync(dirname(pkg), 0o555); r.cli = r.make(); assert.equal(await r.cli.recover(), false)
-  assert.equal(r.cli.stuck(r.e), true); assert.equal(r.cli.pending(), true); assert.deepEqual(await r.look(), { ver: '', latest: '2.1.358', state: 'failed', how: 'npm' })
+  assert.equal(r.cli.stuck(r.e), true); assert.equal(r.cli.pending(), true); assert.deepEqual(await r.look(), { ver: '', latest: '2.1.358', state: 'failed', how: 'npm', guide: 'reinstall' })
   chmodSync(dirname(pkg), 0o755); assert.equal(await r.cli.recover(), true); assert.equal(r.cli.stuck(r.e), false); await SAFE(r)
 })
 test('올리다 AI 가 없어졌고 보관한 것도 없으면 failed 로 알린다', async () => {
   const r = rig({ ...NPMISH, net: LATEST }), pkg = dirname(r.it.info), dir = join(dirname(dirname(pkg)), '.pes-claude'); rmSync(pkg, { recursive: true }); rmSync(r.bin)
   writeFileSync(join(r.home, 'cli.json'), JSON.stringify({ 'claude-code': { latest: '2.1.358', at: r.t, doing: { dir, was: '2.1.300', how: 'npm', bin: r.bin, moves: [{ at: pkg, old: join(dir, 'old0') }] } } })); r.cli = r.make(); await r.cli.recover()
-  assert.deepEqual(await r.look(), { ver: '', latest: '2.1.358', state: 'failed', how: 'npm' }); assert.equal(r.cli.stuck(r.e), false)
+  assert.deepEqual(await r.look(), { ver: '', latest: '2.1.358', state: 'failed', how: 'npm', guide: 'reinstall' }); assert.equal(r.cli.stuck(r.e), false)
 })
 test('npm 은 다 받아 확인한 뒤에야 AI 를 막는다', async () => {
   const r = rig({ ...NPMISH, net: LATEST, plan: { to: '2.1.358' } }); await r.look(); let seen = null, freed = false

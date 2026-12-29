@@ -113,7 +113,7 @@ export function createCli(o) {
   const hide = (t) => homes.reduce((s, h) => s.replace(new RegExp(h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '~'), String(t)).replace(/\/\/[^/@\s]+@/g, '//')
   const log = (s) => o.log(hide(s))
   const told = {}
-  const tell = (e, s) => { if (told[e] !== s) { told[e] = s; log(`${KO[e]}: ${s} — 새 버전은 직접 올려 주세요`) } return null }
+  const tell = (e, s) => { if (told[e] !== s) { told[e] = s; log(`${KO[e]}: ${s} — 브리지가 새 버전으로 올리지 않아요`) } return null }
 
   /** 명령 하나 — 던지지 않는다. 시간이 넘으면 자식까지 끈다(slow) */
   function run(bin, args, ms, env = process.env) {
@@ -200,16 +200,34 @@ export function createCli(o) {
   const dirOf = (e, d) => join(d, `.pes-${BIN[e]}`) // 보관하는 폴더
   /** 올리고 되돌리는 데 드는 자리(새것 · 받은 꾸러미 · 보관한 것)가 있나 */
   const room = (d, files) => { try { return free(d) >= files.reduce((n, f) => n + sizeOf(f), 0) * 2 + 500 * 1024 ** 2 } catch { return false } }
-  /** npm 이 실행 파일을 제대로 놓을 수 있나 {why: 놓지 못하는 이유, globalconfig, allow: 설치 스크립트를 따로 허용해야 한다(npm 12), old: 허용할 길이 없다(12.0)} */
-  async function npmWay(e, npm) {
-    const [maj, min] = (verOf((await run(npm, ['--version'], 60_000)).out) || '0.0.0').split('.').map(Number), claude = e === 'claude-code'
+  /** npm 이 실행 파일을 제대로 놓을 수 있나 {why: 놓지 못하는 이유, globalconfig, prefix: 전역 폴더, allow: 설치 스크립트를 따로 허용해야 한다(npm 12), old: 허용할 길이 없다(12.0)} */
+  async function npmWay(e, npm, env) {
+    const [maj, min] = (verOf((await run(npm, ['--version'], 60_000, env)).out) || '0.0.0').split('.').map(Number), claude = e === 'claude-code'
     // 사용자가 꺼 둔 것을 켜지 않는다. Claude Code 는 설치 스크립트가, 둘 다 선택 의존성이 실행 파일을 놓는다
-    const c = await run(npm, ['config', 'get', 'ignore-scripts', 'omit', 'optional', 'globalconfig'], 60_000), conf = Object.fromEntries(c.out.split(/\r?\n/).map((l) => /^([\w-]+)=(.*)$/.exec(l.trim())?.slice(1)).filter(Boolean))
+    const c = await run(npm, ['config', 'get', 'ignore-scripts', 'omit', 'optional', 'globalconfig', 'prefix'], 60_000, env), conf = Object.fromEntries(c.out.split(/\r?\n/).map((l) => /^([\w-]+)=(.*)$/.exec(l.trim())?.slice(1)).filter(Boolean))
     const why = !maj || c.code || !('omit' in conf) || !/^(true|false)$/.test(conf['ignore-scripts'] ?? '') ? 'npm 설정을 확인하지 못했어요'
       : /\boptional\b/.test(conf.omit) || conf.optional === 'false' ? 'npm 설정이 선택 의존성을 받지 않게 돼 있어요'
       : claude && conf['ignore-scripts'] === 'true' ? 'npm 설정이 설치 스크립트를 돌리지 않게 돼 있어요' : ''
     // npm 12 부터는 설치 스크립트를 기본으로 돌리지 않는다 — 공식 안내대로 이 패키지만 허용한다. 12.0 은 그 길도 없다
-    return { why, globalconfig: conf.globalconfig, allow: claude && maj >= 12, old: claude && maj === 12 && min === 0 }
+    return { why, globalconfig: conf.globalconfig, prefix: conf.prefix ?? '', allow: claude && maj >= 12, old: claude && maj === 12 && min === 0 }
+  }
+  /** 공식 설치가 놓는 자리 {files: 프로그램, links: 링크, at: 보관할 곳} — 아는 짜임이 아니면 null */
+  function layout(e, bin, h) {
+    if (h.how !== 'native') return null
+    let files, links = [], at
+    if (e === 'claude-code') {
+      files = [h.real]
+      if (win) at = dirname(bin)
+      else { if (dirname(bin) !== join(o.home, '.local', 'bin') || linkOf(bin) == null) return null; links = [bin]; at = dirname(dirname(h.real)) }
+    } else {
+      const m = /^(.*[\\/]packages[\\/]standalone)[\\/]releases[\\/][^\\/]+/.exec(h.real)
+      if (!m) return null
+      const cur = join(m[1], 'current'), vis = win ? dirname(bin) : bin
+      try { if (realpathSync(cur).toLowerCase() !== m[0].toLowerCase()) return null } catch { return null }
+      if (linkOf(cur) == null || linkOf(vis) == null) return null
+      files = [m[0]]; links = [cur, vis, ...(win ? [] : [join(dirname(bin), 'codex-code-mode-host')].filter((f) => linkOf(f) != null))]; at = m[1]
+    }
+    return { files, links, at }
   }
   /** 올릴 방법 — 브리지가 올릴 수 없거나 확신할 수 없으면 null */
   async function plan(e, bin, h, to, pol) {
@@ -227,20 +245,9 @@ export function createCli(o) {
       // --prefix 를 바꾸면 npm 의 전역 설정 파일 자리도 바뀐다 — 쓰던 것을 그대로 준다
       return { npm: true, dir, root, pkg, mods, cmd: [npm, ['install', '-g', `${PKG[e]}@${to}`, '--prefix', root, ...(w.globalconfig ? ['--globalconfig', w.globalconfig] : []), '--no-fund', '--no-audit', ...(w.allow ? [`--allow-scripts=${PKG[e]}`] : [])]] }
     }
-    if (h.how !== 'native') return null
-    let files, links = [], at
-    if (e === 'claude-code') {
-      files = [h.real]
-      if (win) at = dirname(bin)
-      else { if (dirname(bin) !== join(o.home, '.local', 'bin') || linkOf(bin) == null) return null; links = [bin]; at = dirname(dirname(h.real)) }
-    } else {
-      const m = /^(.*[\\/]packages[\\/]standalone)[\\/]releases[\\/][^\\/]+/.exec(h.real)
-      if (!m) return null
-      const cur = join(m[1], 'current'), vis = win ? dirname(bin) : bin
-      try { if (realpathSync(cur).toLowerCase() !== m[0].toLowerCase()) return null } catch { return null }
-      if (linkOf(cur) == null || linkOf(vis) == null) return null
-      files = [m[0]]; links = [cur, vis, ...(win ? [] : [join(dirname(bin), 'codex-code-mode-host')].filter((f) => linkOf(f) != null))]; at = m[1]
-    }
+    const l = layout(e, bin, h)
+    if (!l) return null
+    const { files, links, at } = l
     if (![at, ...files.map(dirname), ...links.map(dirname)].every(canWrite)) return null
     if (!room(at, files)) return tell(e, '디스크에 남은 자리가 모자라요')
     // update 명령이 없는 옛 Codex 에 codex update 를 주면 물음으로 알아듣는다 — 있을 때만
@@ -250,37 +257,50 @@ export function createCli(o) {
 
   const canUpdate = async (bin) => /^\s+update\s/m.test((await run(bin, ['--help'], 30_000)).out)
   /**
-   * PES 화면은 how 에 맞는 명령을 그대로 복사하게 안내한다: npm install -g <패키지>@latest · claude update · codex update · brew upgrade --cask <claude-code 로 시작하는 것> · brew upgrade codex
-   * 그 명령을 이 컴퓨터에서 돌리면 잘 쓰던 AI 가 망가질 수 있나 — 그러면 how 를 other 로 알린다(화면이 명령 없이 안내한다)
+   * 사람에게 할 안내 — 여러 경우가 겹치면 앞의 것. PES 화면은 이것으로 글과 명령을 고른다
+   *   reinstall 실행되지 않는다(look 이 정한다) · bad 깔아 보니 브리지와 맞지 않던 버전 — 올리면 안 된다 · off 사용자나 회사가 업데이트를 꺼 두었다
+   *   perm 관리자 권한이 필요한 자리 · other 방법을 정할 수 없다 · rt 브리지가 ~/.pes/runtime 에 깐 npm 판 · cmd how 에 맞는 명령을 그대로 돌리면 된다
+   *   화면의 명령: npm install -g <패키지>@latest · claude update · codex update · brew upgrade --cask <claude-code 로 시작하는 것> · brew upgrade codex. 그대로 돌리면 망가지거나 다른 것이 바뀌면 other
    */
-  async function risky(e, bin, h, to, pol) {
+  async function guideOf(e, bin, h, to, pol) {
     const t = mem[e]?.tried
-    if (t?.to === to && (t.bad || t.seen)) return true // 브리지가 깔아 보니 쓸 수 없던 버전이다
-    if (pol.unsure || (pol.max && cmpVer(to, pol.max) > 0)) return true // 회사가 허용한 버전보다 높으면 켜지지 않는다
-    if (h.how === 'brew') return e === 'codex' ? (h.cask ?? h.formula) !== 'codex' : !/^claude-code/.test(h.cask ?? '') // 이름이 비면 brew 가 깔린 cask 를 모두 올린다
-    if (h.how === 'npm') {
-      const npm = o.npm(), mods = win ? join(h.prefix, 'node_modules') : join(h.prefix, 'lib', 'node_modules'), pkg = join(mods, ...PKG[e].split('/'))
-      if (!npm || linkOf(pkg) != null || !room(mods, [pkg])) return true
-      const w = await npmWay(e, npm)
-      return !!w.why || w.allow // 화면의 명령에는 설치 스크립트를 허용하는 인자가 없다
+    if (t?.to === to && (t.bad || t.seen)) return 'bad'
+    if (o.off || pol.off || (pol.max && cmpVer(to, pol.max) > 0)) return 'off'
+    if (h.how === 'brew') {
+      try { accessSync(/^.*\/(?:Caskroom|Cellar)\/[^/]+\//.exec(h.real)[0], constants.W_OK) } catch { return 'perm' }
+      return !pol.unsure && (e === 'codex' ? (h.cask ?? h.formula) === 'codex' : /^claude-code/.test(h.cask ?? '')) ? 'cmd' : 'other' // 맞는 이름이 없으면 brew 가 깔린 cask 를 모두 올린다
     }
-    if (h.how !== 'native') return false
-    return !room(dirname(h.real), [h.real]) || (e === 'codex' && !(await canUpdate(bin))) // update 가 없는 옛 Codex 는 그 말을 AI 에게 시키는 일로 알아듣는다
+    if (h.how === 'npm') {
+      const mods = win ? join(h.prefix, 'node_modules') : join(h.prefix, 'lib', 'node_modules'), pkg = join(mods, ...PKG[e].split('/'))
+      if (![mods, dirname(pkg), win ? h.prefix : join(h.prefix, 'bin')].every(canWrite)) return 'perm'
+      // 사용자가 터미널에서 쓸 npm — 그 폴더에 함께 있는 것이 먼저다
+      const near = join(h.prefix, win ? 'npm.cmd' : join('bin', 'npm')), npm = there(near) ? near : o.npm()
+      if (pol.unsure || pol.channel !== 'latest' || !npm || linkOf(pkg) != null || !room(mods, [pkg])) return 'other'
+      const w = await npmWay(e, npm, { ...process.env, PATH: dirname(near) + (win ? ';' : ':') + (process.env.PATH ?? '') })
+      if (w.why || w.allow) return 'other' // 화면의 명령에는 설치 스크립트를 허용하는 인자가 없다
+      const at = (d) => { try { d = realpathSync(d) } catch {} return win ? d.toLowerCase() : d }
+      if (at(h.prefix) === at(join(o.home, '.pes', 'runtime'))) return 'rt'
+      return w.prefix && at(w.prefix) === at(h.prefix) ? 'cmd' : 'other' // 다른 폴더에 하나 더 깔릴 수 있다
+    }
+    const l = h.how === 'native' ? layout(e, bin, h) : null
+    if (!l) return 'other'
+    if (![l.at, ...l.files.map(dirname), ...l.links.map(dirname)].every(canWrite)) return 'perm'
+    return !pol.unsure && room(l.at, l.files) && (e !== 'codex' || (await canUpdate(bin))) ? 'cmd' : 'other' // update 가 없는 옛 Codex 는 그 말을 AI 에게 시키는 일로 알아듣는다
   }
 
   // ── 알릴 값 ──
   /** 되돌리지 못한 채로 있나 — 그동안은 그 AI 를 띄우지 않는다 */
   const stuck = (e) => { const d = mem[e]?.doing; return active !== e && !!d?.moves && !d.done }
-  /** 지금 상태 {ver, latest, state, how} — 깔려 있지 않으면 null */
+  /** 지금 상태 {ver, latest, state, how, guide} — 깔려 있지 않으면 null */
   async function look(e) {
     const m = mem[e], bin = stuck(e) ? null : o.bin(e)
-    if (!bin) { const how = stuck(e) ? m.doing.how : m?.lost; return how ? { ver: '', latest: m.latest ?? '', state: 'failed', how } : null }
+    if (!bin) { const how = stuck(e) ? m.doing.how : m?.lost; return how ? { ver: '', latest: m.latest ?? '', state: 'failed', how, guide: 'reinstall' } : null }
     const h = howInstalled(e, bin, { home: o.home, win }), pol = await policy(e), [{ v: ver }, latest] = [await verNow(bin), await latestOf(e, h, pol.channel)]
-    const { tried, lost } = mem[e], r = { ver, latest, state: 'ok', how: h.how }
+    const { tried, lost } = mem[e], r = { ver, latest, state: 'ok', how: h.how, guide: '' }
     if (ver && lost) keep(e, { lost: undefined })
-    if (!ver) r.state = tried || lost ? 'failed' : 'ok'
+    if (!ver) return { ...r, state: 'failed', guide: 'reinstall' } // 실행되지 않는다
     else if (latest && cmpVer(ver, latest) < 0) r.state = active === e ? 'wait' : tried?.to === latest && (tried.bad || now() - tried.at < DAY) ? 'failed' : (await plan(e, bin, h, latest, pol)) ? 'wait' : 'manual'
-    if (ver && (r.state === 'manual' || r.state === 'failed') && r.how !== 'other' && (await risky(e, bin, h, latest, pol))) r.how = 'other'
+    if (r.state === 'manual' || r.state === 'failed') r.guide = await guideOf(e, bin, h, latest, pol)
     return r
   }
   /** PES 에 알릴 값 — 깔린 AI 만(올리다 없어진 AI 는 failed 로 알린다). 50분 동안은 다시 보지 않는다 */
@@ -447,7 +467,7 @@ export function createCli(o) {
           if (r.code) return await drop(reason(r))
           const mods = win ? join(p.root, 'node_modules') : join(p.root, 'lib', 'node_modules'), names = (q) => readdirSync(q).filter((f) => f !== '.package-lock.json').join(), [scope, name] = PKG[e].split('/'), neu = join(mods, scope, name)
           const c = await check(e, win ? join(p.root, `${BIN[e]}.cmd`) : join(p.root, 'bin', BIN[e]), base)
-          if (c.why) return await drop(c.why, c.bad, true)
+          if (c.why) return await drop(c.why, c.bad, c.v !== was)
           if (names(mods) !== scope || names(join(mods, scope)) !== name || linkOf(neu) != null) return await drop('새 버전의 폴더 짜임이 달라요', true)
           open = await hold(); if (asking) await asking
           if ((await verNow(bin)).v !== was) return await drop('그사이 버전이 바뀌었어요')
