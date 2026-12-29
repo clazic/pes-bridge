@@ -260,13 +260,13 @@ export function createCli(o) {
   const canUpdate = async (bin) => /^\s+update\s/m.test((await run(bin, ['--help'], 30_000)).out)
   /**
    * 사람에게 할 안내 — 여러 경우가 겹치면 앞의 것. PES 화면은 이것으로 글과 명령을 고른다
-   *   reinstall 실행되지 않는다(look 이 정한다) · bad 깔아 보니 브리지와 맞지 않던 버전 — 올리면 안 된다 · off 사용자나 회사가 업데이트를 꺼 두었다
+   *   reinstall 실행되지 않는다(look 이 정한다) · bad 깔아 보니 브리지와 맞지 않거나 실행 파일을 받지 못한 버전 — 직접 올리면 안 된다 · off 사용자나 회사가 업데이트를 꺼 두었다
    *   perm 관리자 권한이 필요한 자리 · other 방법을 정할 수 없다 · rt 브리지가 ~/.pes/runtime 에 깐 npm 판 · cmd how 에 맞는 명령을 그대로 돌리면 된다
    *   화면의 명령: npm install -g <패키지>@latest · claude update · codex update · brew upgrade --cask <claude-code 로 시작하는 것> · brew upgrade codex. 그대로 돌리면 망가지거나 다른 것이 바뀌면 other
    */
   async function guideOf(e, bin, h, to, pol) {
     const t = mem[e]?.tried
-    if (t?.to === to && (t.bad || t.seen)) return 'bad'
+    if (t?.to === to && (t.bad || t.seen || t.part)) return 'bad' // part: 직접 깔면 쓰던 자리에 바로 놓여, 이번처럼 실행 파일을 받지 못하면 쓰던 것까지 없어진다
     if (o.off || pol.off || (pol.max && cmpVer(to, pol.max) > 0)) return 'off'
     if (h.how === 'brew') {
       try { accessSync(/^.*\/(?:Caskroom|Cellar)\/[^/]+\//.exec(h.real)[0], constants.W_OK) } catch { return 'perm' }
@@ -278,7 +278,6 @@ export function createCli(o) {
       // 사용자가 터미널에서 쓸 npm — 그 폴더에 함께 있는 것이 먼저다
       const near = join(h.prefix, win ? 'npm.cmd' : join('bin', 'npm')), npm = there(near) ? near : o.npm()
       if (pol.unsure || pol.channel !== 'latest' || !npm || linkOf(pkg) != null || !room(mods, [pkg])) return 'other'
-      if (t?.to === to && t.part) return 'other' // 화면의 명령은 쓰던 자리에 바로 깐다 — 이번처럼 실행 파일을 받지 못하면 쓰던 것까지 없어진다
       const w = await npmWay(e, npm, { ...process.env, PATH: dirname(near) + (win ? ';' : ':') + (process.env.PATH ?? '') })
       if (w.why || w.allow) return 'other' // 화면의 명령에는 설치 스크립트를 허용하는 인자가 없다
       const at = (d) => { try { d = realpathSync(d) } catch {} return win ? d.toLowerCase() : d }

@@ -98,7 +98,7 @@ if (mode === 'up') {
     await new Promise((ok) => reg.listen(0, '127.0.0.1', ok))
     rmSync(state, { force: true }); logs.length = 0; c = make(); await look(c); part = { npm_config_registry: `http://127.0.0.1:${reg.address().port}/`, npm_config_cache: join(tempHome(), 'npm-cache') }; await c.upgrade(e); part = null; reg.close(); v = await look(c)
     assert.ok(hid > 0, '실행 파일을 주지 않은 적이 있다')
-    assert.ok(logs.some((l) => l.includes('실행 파일을 받지 못했어요')), logs.join('\n')); assert.deepEqual([v.ver, v.state, v.guide], [prev, 'failed', 'other']); assert.equal(version(), prev)
+    assert.ok(logs.some((l) => l.includes('실행 파일을 받지 못했어요')), logs.join('\n')); assert.deepEqual([v.ver, v.state, v.guide], [prev, 'failed', 'bad']); assert.equal(version(), prev)
     const m = JSON.parse(readFileSync(state, 'utf8'))[e]; assert.equal(m.tried.bad, undefined); assert.equal(m.tried.part, true); assert.equal(existsSync(keepDir), false); console.log('실행 파일을 받지 못한 때 통과')
   }
   process.exit(0)

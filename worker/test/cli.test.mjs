@@ -126,7 +126,7 @@ for (const [name, o, plan] of [['인자가 없어진 새 버전(공식 설치)',
     r.t += 3 * DAY; assert.equal((await r.look()).state, 'failed') // 이 버전은 다시 하지 않는다
     r.net[`${NATIVE}latest`] = '2.1.359'; r.rc({ 'view @anthropic-ai/claude-code': '2.1.359' }); r.t += DAY; assert.equal((await r.look()).state, 'wait') // 다음 버전은 한다
   })
-for (const [name, plan, guide] of [['실행되지 않음', { broken: true }, 'bad'], ['실행 파일을 받지 못함(끝 코드 0)', { part: true }, 'other']]) for (const [e, o] of [['Claude Code', NPMISH], ['Codex', { kind: 'codex', ver: '0.172.0', ...NPMISH }]])
+for (const [name, plan, guide] of [['실행되지 않음', { broken: true }, 'bad'], ['실행 파일을 받지 못함(끝 코드 0)', { part: true }, 'bad']]) for (const [e, o] of [['Claude Code', NPMISH], ['Codex', { kind: 'codex', ver: '0.172.0', ...NPMISH }]])
   test(`npm 새 버전을 굳히지 않고 하루 뒤에 다시 받는다: ${e} ${name}`, async () => {
     const to = o.ver ? '0.180.0' : '2.1.358', r = rig({ ...o, net: LATEST, plan: { to, ...plan } }); await r.up()
     const v = await SAFE(r, o.ver); assert.deepEqual([v.state, v.guide], ['failed', guide]); if (plan.part) assert.ok(r.logs.some((l) => /실행 파일을 받지 못했어요/.test(l)), r.logs.join('\n'))
